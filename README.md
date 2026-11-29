@@ -94,7 +94,7 @@ Edit `.env` before starting the service.
 | `LEAD_ENRICHMENT_RETENTION_DAYS` | Terminal snapshot/file retention | `30` |
 | `LEAD_ENRICHMENT_MAX_UPLOAD_BYTES` | Maximum multipart upload | `5368709120` |
 | `TAVILY_API_KEY` | Tavily API key for opt-in search discovery | Empty |
-| `LEAD_LLM_GEMINI_MIN_INTERVAL_MS` | Minimum time between Gemini request starts in this process (minimum 1000 ms) | `6000` |
+| `LEAD_LLM_GEMINI_MIN_INTERVAL_MS` | Initial minimum time between Gemini requests (minimum 1000 ms); overridden by a saved admin setting | `6000` |
 
 Provider/finder secrets remain on the enrichment host:
 
@@ -237,7 +237,10 @@ before this recovery support can still require another search. Resuming a job
 may also continue searching other businesses and incur additional costs.
 
 Gemini requests, including connection tests and retries, are paced across jobs
-in one service process (10 requests per minute by default). HTTP 429 responses
+in one service process (10 requests per minute by default). Admins can change
+the requests-per-minute limit under Lead Enrichment > Settings; changes apply
+to queued requests without a restart and are persisted in the service's state
+directory, overriding the environment default on later starts. HTTP 429 responses
 are retried at most twice with backoff; a `Retry-After` longer than 30 seconds
 is not retried automatically. If Gemini remains unavailable, the configured
 fallback is attempted and the job pauses if AI review is still unavailable.

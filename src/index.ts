@@ -19,7 +19,8 @@ import { diskUsage, memoryUsage } from "./resources";
 import { applyRetention, previewRetention } from "./retention";
 import { getCliVersion, printCliHelp } from "./cli";
 import { detectCsvHeaderMappings } from "./csv";
-import { testLlmConnection } from "./provider-adapters";
+import { notifyGeminiRateChanged, testLlmConnection } from "./provider-adapters";
+import { getServiceSettings, isValidGeminiRate, loadServiceSettings, saveServiceSettings } from "./service-settings";
 
 // This entry point supports two modes: a local HTTP service or a one-shot CLI job.
 export const app = express();
@@ -36,6 +37,7 @@ const port = config.port;
 ensureDir(stateDir);
 ensureDir(inputDir);
 ensureDir(outputDir);
+loadServiceSettings(stateDir);
 app.use(requireServiceAuth);
 
 // Track only jobs currently running in this process. Durable job state is read from disk.
@@ -154,6 +156,26 @@ app.get("/health", async (_req, res) => {
 app.post("/ai/test", async (_req, res) => {
   const result = await testLlmConnection();
   res.status(result.ok ? 200 : 503).json(result);
+});
+
+app.get("/settings", (_req, res) => {
+  res.json(getServiceSettings());
+});
+
+app.put("/settings", (req, res) => {
+  const rate: unknown = req.body?.geminiRequestsPerMinute;
+  if (!isValidGeminiRate(rate)) {
+    res.status(400).json({ error: "Gemini requests per minute must be between 1 and 60000" });
+    return;
+  }
+  try {
+    const settings = saveServiceSettings(stateDir, rate);
+    notifyGeminiRateChanged();
+    res.json(settings);
+  } catch (error) {
+    console.error("[lead-enrichment] unable to save service settings", error);
+    res.status(500).json({ error: "Unable to save service settings" });
+  }
 });
 
 app.get("/jobs", async (_req, res) => {

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { parse } from "csv-parse/sync";
 import { config } from "../src/config";
 import { runLeadJob, VERIFIER_REVIEW_REQUIRED } from "../src/job";
-import { enrichWithLlm } from "../src/provider-adapters";
+import { enrichWithLlm, notifyGeminiRateChanged } from "../src/provider-adapters";
 import { rankedCandidateEmails, stableRowId } from "../src/csv";
 import { completePendingBatch, loadPendingBatch, pendingRequestId, reconcileBatchAcknowledgements, savePendingBatch } from "../src/pending-batch";
 import { saveJobState } from "../src/state";
@@ -67,6 +67,45 @@ test("Gemini requests from concurrent reviews are paced and queued cancellation 
   await assert.rejects(cancelled, { name: "AbortError" });
   await first;
   assert.equal(starts.length, 4);
+});
+
+test("changing the Gemini rate reschedules queued requests without restarting", async (t) => {
+  const previous = {
+    enabled: config.llmEnabled, provider: config.llmProvider, key: config.llmApiKey,
+    fallback: config.llmFallbackApiKey, interval: config.llmGeminiMinIntervalMs,
+  };
+  config.llmEnabled = true;
+  config.llmProvider = "gemini";
+  config.llmApiKey = "ai-key";
+  config.llmFallbackApiKey = "";
+  config.llmGeminiMinIntervalMs = 300;
+  t.after(() => {
+    config.llmEnabled = previous.enabled;
+    config.llmProvider = previous.provider;
+    config.llmApiKey = previous.key;
+    config.llmFallbackApiKey = previous.fallback;
+    config.llmGeminiMinIntervalMs = previous.interval;
+    notifyGeminiRateChanged();
+  });
+  const starts: number[] = [];
+  t.mock.method(globalThis, "fetch", async () => {
+    starts.push(Date.now());
+    return Response.json({ candidates: [{ content: { parts: [{ text: '{"names":[]}' }] } }] });
+  });
+  await enrichWithLlm({}, undefined, true);
+  const next = enrichWithLlm({}, undefined, true);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  config.llmGeminiMinIntervalMs = 50;
+  notifyGeminiRateChanged();
+  await next;
+  assert.ok(starts[1] - starts[0] >= 48);
+  assert.ok(starts[1] - starts[0] < 250);
+  const slower = enrichWithLlm({}, undefined, true);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  config.llmGeminiMinIntervalMs = 100;
+  notifyGeminiRateChanged();
+  await slower;
+  assert.ok(starts[2] - starts[1] >= 98);
 });
 
 test("Gemini retries transient 429s, but bounds retries and respects long Retry-After", async (t) => {

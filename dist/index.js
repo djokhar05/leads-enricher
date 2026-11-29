@@ -53,6 +53,7 @@ const retention_1 = require("./retention");
 const cli_1 = require("./cli");
 const csv_1 = require("./csv");
 const provider_adapters_1 = require("./provider-adapters");
+const service_settings_1 = require("./service-settings");
 // This entry point supports two modes: a local HTTP service or a one-shot CLI job.
 exports.app = (0, express_1.default)();
 exports.app.use(express_1.default.json({ limit: "2mb" }));
@@ -66,6 +67,7 @@ const port = config_1.config.port;
 (0, state_1.ensureDir)(stateDir);
 (0, state_1.ensureDir)(inputDir);
 (0, state_1.ensureDir)(outputDir);
+(0, service_settings_1.loadServiceSettings)(stateDir);
 exports.app.use(security_1.requireServiceAuth);
 // Track only jobs currently running in this process. Durable job state is read from disk.
 const running = new Map();
@@ -158,6 +160,25 @@ exports.app.get("/health", async (_req, res) => {
 exports.app.post("/ai/test", async (_req, res) => {
     const result = await (0, provider_adapters_1.testLlmConnection)();
     res.status(result.ok ? 200 : 503).json(result);
+});
+exports.app.get("/settings", (_req, res) => {
+    res.json((0, service_settings_1.getServiceSettings)());
+});
+exports.app.put("/settings", (req, res) => {
+    const rate = req.body?.geminiRequestsPerMinute;
+    if (!(0, service_settings_1.isValidGeminiRate)(rate)) {
+        res.status(400).json({ error: "Gemini requests per minute must be between 1 and 60000" });
+        return;
+    }
+    try {
+        const settings = (0, service_settings_1.saveServiceSettings)(stateDir, rate);
+        (0, provider_adapters_1.notifyGeminiRateChanged)();
+        res.json(settings);
+    }
+    catch (error) {
+        console.error("[lead-enrichment] unable to save service settings", error);
+        res.status(500).json({ error: "Unable to save service settings" });
+    }
 });
 exports.app.get("/jobs", async (_req, res) => {
     const jobs = (0, state_1.loadJobStates)(stateDir);

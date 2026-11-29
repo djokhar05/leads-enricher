@@ -1,17 +1,34 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.testLlmConnection = exports.enrichWithLlm = exports.findCandidates = void 0;
+exports.testLlmConnection = exports.enrichWithLlm = exports.findCandidates = exports.notifyGeminiRateChanged = void 0;
 const config_1 = require("./config");
 const promises_1 = require("node:timers/promises");
 let geminiQueue = Promise.resolve();
 let lastGeminiRequestAt = 0;
+let geminiRateChanged = new AbortController();
+const notifyGeminiRateChanged = () => {
+    geminiRateChanged.abort();
+    geminiRateChanged = new AbortController();
+};
+exports.notifyGeminiRateChanged = notifyGeminiRateChanged;
 const waitForGeminiTurn = async (signal) => {
     signal?.throwIfAborted();
     const turn = geminiQueue.then(async () => {
         signal?.throwIfAborted();
-        const delay = Math.max(0, lastGeminiRequestAt + config_1.config.llmGeminiMinIntervalMs - Date.now());
-        if (delay)
-            await (0, promises_1.setTimeout)(delay, undefined, { signal });
+        for (;;) {
+            const delay = Math.max(0, lastGeminiRequestAt + config_1.config.llmGeminiMinIntervalMs - Date.now());
+            if (!delay)
+                break;
+            const changed = geminiRateChanged.signal;
+            try {
+                await (0, promises_1.setTimeout)(delay, undefined, { signal: signal ? AbortSignal.any([signal, changed]) : changed });
+            }
+            catch (error) {
+                signal?.throwIfAborted();
+                if (!changed.aborted)
+                    throw error;
+            }
+        }
         signal?.throwIfAborted();
         lastGeminiRequestAt = Date.now();
     });

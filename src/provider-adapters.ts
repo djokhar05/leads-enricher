@@ -3,13 +3,28 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 let geminiQueue: Promise<void> = Promise.resolve();
 let lastGeminiRequestAt = 0;
+let geminiRateChanged = new AbortController();
+
+export const notifyGeminiRateChanged = (): void => {
+  geminiRateChanged.abort();
+  geminiRateChanged = new AbortController();
+};
 
 const waitForGeminiTurn = async (signal?: AbortSignal): Promise<void> => {
   signal?.throwIfAborted();
   const turn = geminiQueue.then(async () => {
     signal?.throwIfAborted();
-    const delay = Math.max(0, lastGeminiRequestAt + config.llmGeminiMinIntervalMs - Date.now());
-    if (delay) await sleep(delay, undefined, { signal });
+    for (;;) {
+      const delay = Math.max(0, lastGeminiRequestAt + config.llmGeminiMinIntervalMs - Date.now());
+      if (!delay) break;
+      const changed = geminiRateChanged.signal;
+      try {
+        await sleep(delay, undefined, { signal: signal ? AbortSignal.any([signal, changed]) : changed });
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (!changed.aborted) throw error;
+      }
+    }
     signal?.throwIfAborted();
     lastGeminiRequestAt = Date.now();
   });
