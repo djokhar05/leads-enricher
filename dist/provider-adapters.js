@@ -157,6 +157,44 @@ const enrichWithLlm = async (input, signal, requireEvidence = false) => {
             tokenCount: Number(body.usage?.total_tokens) || 0,
         };
     };
+    if (requireEvidence) {
+        const errors = [];
+        const describeError = (provider, error) => {
+            if (error instanceof SyntaxError)
+                return `${provider}: invalid JSON`;
+            if (error instanceof Error && /^(Gemini|OpenAI) returned HTTP \d{3}$/.test(error.message)) {
+                return error.message;
+            }
+            if (error instanceof Error && error.message === "AI search review returned invalid evidence") {
+                return `${provider}: invalid evidence format`;
+            }
+            return `${provider}: request failed or response could not be read`;
+        };
+        const primaryName = config_1.config.llmProvider === "gemini" ? "Gemini" : "OpenAI";
+        try {
+            const primary = config_1.config.llmProvider === "gemini"
+                ? await callGemini()
+                : await callOpenAI(config_1.config.llmApiKey, config_1.config.llmBaseUrl || "https://api.openai.com/v1", config_1.config.llmModel);
+            if (primary)
+                return primary;
+            errors.push(`${primaryName}: not configured`);
+        }
+        catch (error) {
+            signal?.throwIfAborted();
+            errors.push(describeError(primaryName, error));
+        }
+        try {
+            const fallback = await callOpenAI(config_1.config.llmFallbackApiKey, config_1.config.llmFallbackBaseUrl, config_1.config.llmFallbackModel);
+            if (fallback)
+                return fallback;
+            errors.push("OpenAI fallback: not configured");
+        }
+        catch (error) {
+            signal?.throwIfAborted();
+            errors.push(describeError("OpenAI fallback", error));
+        }
+        throw new Error(`AI search review unavailable: ${errors.join("; ")}`);
+    }
     try {
         if (config_1.config.llmProvider === "gemini") {
             const primary = await callGemini();

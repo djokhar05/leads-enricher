@@ -131,4 +131,28 @@ test("review decisions resume a paused batch without a second resume call", { ti
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   assert.equal(loadJobStates(config.stateDir)[0]?.status, "completed");
+
+  const researchOutput = path.join(config.outputDir, "research-output.csv");
+  fs.writeFileSync(researchOutput, "");
+  savePendingBatch(config.stateDir, {
+    version: 1, jobId: "research-resume", requestId: "not-submitted",
+    startRow: 1, endRow: 1, outputOffset: 0, readyVerifierCompleted: true, researchCompleted: true,
+    rows: [{ rowId: stableRowId(row, 1), source: row, verificationStatus: "not_processed", provenance: [] }],
+  });
+  saveJobState(config.stateDir, {
+    id: "research-resume", status: "failed", inputPath, outputPath: researchOutput,
+    provider: "builtin", checkpointRow: 0, processedRows: 0, totalRows: 1,
+    providerChecksCount: 0, billableChecksCount: 0,
+    settings: { providerCallLimit: 10, batchSize: 1, sequentialVerification: true, excludeMissingEmail: false },
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  });
+  const resumeResponse = await originalFetch(`http://127.0.0.1:${address.port}/jobs/research-resume/resume`, {
+    method: "POST", headers,
+  });
+  assert.equal(resumeResponse.status, 202);
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (loadJobStates(config.stateDir).find((state) => state.id === "research-resume")?.status === "completed") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(loadJobStates(config.stateDir).find((state) => state.id === "research-resume")?.status, "completed");
 });

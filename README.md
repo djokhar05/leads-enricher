@@ -229,6 +229,12 @@ unavailable. On recovery or a later batch, an exhausted combination may be
 marked `search_attempt_limit_reached_or_interrupted`; previous search results
 are not shared across batches.
 
+For new searches, returned snippets are saved in the private pending batch
+before AI review, so a failed review can be retried without repeating that
+search. Searches interrupted before their results were saved and jobs created
+before this recovery support can still require another search. Resuming a job
+may also continue searching other businesses and incur additional costs.
+
 Mapped domains are normalized and a small set of social/directory domains is
 excluded from email generation, but the service does not independently confirm
 that a mapped domain belongs to the business or exclude every directory domain.

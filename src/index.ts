@@ -684,12 +684,11 @@ app.post("/jobs/:jobId/resume", async (req, res) => {
     res.status(409).json({ error: "Only paused, failed, or cancelled jobs can resume" });
     return;
   }
-  if (loadPendingBatch(stateDir, jobId)) {
-    const pending = loadPendingBatch(stateDir, jobId);
-    if (!pending) {
-      res.status(409).json({ error: "The pending verifier batch is missing; operator review is required" });
-      return;
-    }
+  const pending = loadPendingBatch(stateDir, jobId);
+  const verifierInFlight = pending && (existing.settings?.sequentialVerification
+    ? Boolean(pending.activeRequestId)
+    : !pending.readyVerifierCompleted || Boolean(pending.researchRequestId && !pending.researchVerifierCompleted));
+  if (pending && verifierInFlight) {
     try {
       const response = await fetch(
         `${verifierBaseUrl.replace(/\/$/, "")}/api/batches/${encodeURIComponent(pendingRequestId(pending))}`,

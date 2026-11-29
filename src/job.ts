@@ -785,21 +785,29 @@ export const runLeadJob = async (
           if (!pending) throw new Error("Missing pending enrichment batch");
           const searchKey = createHash("sha256").update(groupKey).digest("hex");
           pending.searchAttempts ||= {};
+          pending.searchResults ||= {};
           const searchAttempts = state.searchAttempts ||= {};
           const priorAttempts = Math.max(searchAttempts[searchKey] || 0, pending.searchAttempts[searchKey] || 0);
-          interruptedSearch = priorAttempts >= 2 || (priorAttempts >= 1 && !company.phone && !company.address);
-          while ((searchAttempts[searchKey] || priorAttempts) < 2 && discoveredNames.length === 0) {
+          interruptedSearch = !pending.searchResults[searchKey] &&
+            (priorAttempts >= 2 || (priorAttempts >= 1 && !company.phone && !company.address));
+          while ((pending.searchResults[searchKey] || (searchAttempts[searchKey] || priorAttempts) < 2) &&
+              discoveredNames.length === 0) {
             const attempt = searchAttempts[searchKey] || priorAttempts;
-            if (attempt === 1 && !company.phone && !company.address) break;
-            if ((state.searchRequestsCount || 0) >= (options.searchCallLimit ?? 100)) {
-              throw new Error("Tavily search request limit reached");
+            let results = pending.searchResults[searchKey];
+            if (!results) {
+              if (attempt === 1 && !company.phone && !company.address) break;
+              if ((state.searchRequestsCount || 0) >= (options.searchCallLimit ?? 100)) {
+                throw new Error("Tavily search request limit reached");
+              }
+              state.searchRequestsCount = (state.searchRequestsCount || 0) + 1;
+              searchAttempts[searchKey] = attempt + 1;
+              state = saveJobState(options.stateDir, state);
+              pending.searchAttempts[searchKey] = attempt + 1;
+              savePendingBatch(options.stateDir, pending);
+              results = await researchCompanySearch(company, config.tavilyApiKey, options.signal, attempt === 1);
+              pending.searchResults[searchKey] = results;
+              savePendingBatch(options.stateDir, pending);
             }
-            state.searchRequestsCount = (state.searchRequestsCount || 0) + 1;
-            searchAttempts[searchKey] = attempt + 1;
-            state = saveJobState(options.stateDir, state);
-            pending.searchAttempts[searchKey] = attempt + 1;
-            savePendingBatch(options.stateDir, pending);
-            const results = await researchCompanySearch(company, config.tavilyApiKey, options.signal, attempt === 1);
             for (const result of results) {
               if (!matchesBusiness(result, company)) continue;
               const review = await enrichWithLlm({
@@ -821,6 +829,10 @@ export const runLeadJob = async (
                 searchEvidence = { ...evidence, url: result.url };
                 break;
               }
+            }
+            if (discoveredNames.length === 0) {
+              delete pending.searchResults[searchKey];
+              savePendingBatch(options.stateDir, pending);
             }
           }
         }
@@ -852,6 +864,9 @@ export const runLeadJob = async (
         pending.rows = batch;
         pending.tokenCount = state.tokenCount;
         pending.costEstimateUsd = state.costEstimateUsd;
+        if (pending.searchResults) {
+          delete pending.searchResults[createHash("sha256").update(groupKey).digest("hex")];
+        }
         pending.researchFinishedGroups = [
           ...new Set([...(pending.researchFinishedGroups || []), createHash("sha256").update(groupKey).digest("hex")]),
         ];

@@ -30,6 +30,50 @@ const batchResponder = (
   };
 };
 
+test("AI search review accepts empty results and reports sanitized provider failures", async (t) => {
+  const previous = {
+    enabled: config.llmEnabled, provider: config.llmProvider, key: config.llmApiKey,
+    base: config.llmBaseUrl, fallbackKey: config.llmFallbackApiKey, fallbackBase: config.llmFallbackBaseUrl,
+  };
+  config.llmEnabled = true;
+  config.llmProvider = "gemini";
+  config.llmApiKey = "primary-secret";
+  config.llmBaseUrl = "http://primary.test";
+  config.llmFallbackApiKey = "fallback-secret";
+  config.llmFallbackBaseUrl = "http://fallback.test";
+  t.after(() => {
+    config.llmEnabled = previous.enabled;
+    config.llmProvider = previous.provider;
+    config.llmApiKey = previous.key;
+    config.llmBaseUrl = previous.base;
+    config.llmFallbackApiKey = previous.fallbackKey;
+    config.llmFallbackBaseUrl = previous.fallbackBase;
+  });
+  let fail = false;
+  let fallbackCalls = 0;
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0]) => {
+    if (String(input).startsWith("http://primary.test")) {
+      if (fail) return new Response(null, { status: 429 });
+      return Response.json({ candidates: [{ content: { parts: [{ text: '{"names":[]}' }] } }] });
+    }
+    fallbackCalls += 1;
+    return new Response(null, { status: 401 });
+  });
+  const empty = await enrichWithLlm({ companyName: "Example" }, undefined, true);
+  assert.deepEqual(empty?.names, []);
+  assert.equal(fallbackCalls, 0);
+  fail = true;
+  await assert.rejects(
+    enrichWithLlm({ companyName: "Example" }, undefined, true),
+    (error: Error) => {
+      assert.match(error.message, /Gemini returned HTTP 429; OpenAI returned HTTP 401/);
+      assert.doesNotMatch(error.message, /secret/);
+      return true;
+    },
+  );
+  assert.equal(fallbackCalls, 1);
+});
+
 test("sequential verification stops after a valid candidate and prefers a later valid result", async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lead-sequential-"));
   const oldAuditDir = config.auditDir;
@@ -317,14 +361,17 @@ test("opt-in search reviews source evidence and preserves its request limit on r
       searchDiscoveryEnabled: true, searchCallLimit: 1,
     });
     assert.equal(invalidResponse.status, "failed");
-    assert.match(invalidResponse.error || "", /AI search review unavailable/);
+    assert.match(invalidResponse.error || "", /AI search review unavailable: Gemini: invalid JSON/);
+    const callsBeforeResume = searchCalls;
+    quote = "Jane Smith is the founder of Acme.";
     const resumed = await runLeadJob({
       ...options, id: "invalid-response", outputPath: path.join(directory, "invalid-response.csv"),
       initialState: invalidResponse,
     });
     assert.equal(resumed.status, "completed");
+    assert.equal(searchCalls, callsBeforeResume);
     const resumedRows: Array<Record<string, string>> = parse(fs.readFileSync(path.join(directory, "invalid-response.csv")), { columns: true });
-    assert.equal(resumedRows[0].verification_reason, "search_attempt_limit_reached_or_interrupted");
+    assert.equal(resumedRows[0].candidate_email, "jane.smith@search-company.test");
 
     const limited = await runLeadJob({
       ...options, id: "limited", outputPath: path.join(directory, "limited.csv"),

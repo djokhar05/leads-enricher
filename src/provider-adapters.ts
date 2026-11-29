@@ -236,6 +236,40 @@ export const enrichWithLlm = async (
     };
   };
 
+  if (requireEvidence) {
+    const errors: string[] = [];
+    const describeError = (provider: string, error: unknown): string => {
+      if (error instanceof SyntaxError) return `${provider}: invalid JSON`;
+      if (error instanceof Error && /^(Gemini|OpenAI) returned HTTP \d{3}$/.test(error.message)) {
+        return error.message;
+      }
+      if (error instanceof Error && error.message === "AI search review returned invalid evidence") {
+        return `${provider}: invalid evidence format`;
+      }
+      return `${provider}: request failed or response could not be read`;
+    };
+    const primaryName = config.llmProvider === "gemini" ? "Gemini" : "OpenAI";
+    try {
+      const primary = config.llmProvider === "gemini"
+        ? await callGemini()
+        : await callOpenAI(config.llmApiKey, config.llmBaseUrl || "https://api.openai.com/v1", config.llmModel);
+      if (primary) return primary;
+      errors.push(`${primaryName}: not configured`);
+    } catch (error) {
+      signal?.throwIfAborted();
+      errors.push(describeError(primaryName, error));
+    }
+    try {
+      const fallback = await callOpenAI(config.llmFallbackApiKey, config.llmFallbackBaseUrl, config.llmFallbackModel);
+      if (fallback) return fallback;
+      errors.push("OpenAI fallback: not configured");
+    } catch (error) {
+      signal?.throwIfAborted();
+      errors.push(describeError("OpenAI fallback", error));
+    }
+    throw new Error(`AI search review unavailable: ${errors.join("; ")}`);
+  }
+
   try {
     if (config.llmProvider === "gemini") {
       const primary = await callGemini();

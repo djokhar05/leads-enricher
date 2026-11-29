@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { LeadRow } from "./types";
+import type { WebsiteResearchResult } from "./website-research";
 
 export interface PendingBatch {
   version: 1;
@@ -26,6 +27,7 @@ export interface PendingBatch {
   activeRequestId?: string;
   completedRequestIds?: string[];
   searchAttempts?: Record<string, number>;
+  searchResults?: Record<string, WebsiteResearchResult[]>;
   researchFinishedGroups?: string[];
   sequential?: {
     phase: "ready" | "research";
@@ -70,6 +72,12 @@ export const loadPendingBatch = (directory: string, jobId: string): PendingBatch
       (batch.searchAttempts !== undefined &&
         (typeof batch.searchAttempts !== "object" || batch.searchAttempts === null ||
           Object.values(batch.searchAttempts).some((count) => !Number.isSafeInteger(count) || count < 0 || count > 2))) ||
+      (batch.searchResults !== undefined &&
+        (typeof batch.searchResults !== "object" || batch.searchResults === null ||
+          Object.values(batch.searchResults).some((results) =>
+            !Array.isArray(results) || results.length > 5 || results.some((result) =>
+              !result || typeof result.url !== "string" || typeof result.title !== "string" ||
+              typeof result.text !== "string" || result.source !== "public-search")))) ||
       (batch.researchFinishedGroups !== undefined &&
         (!Array.isArray(batch.researchFinishedGroups) ||
           batch.researchFinishedGroups.some((key) => typeof key !== "string"))) ||
