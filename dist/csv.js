@@ -1,7 +1,8 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.detectCsvHeaderMappings = exports.splitFullName = exports.normalizeDomain = exports.csvEscape = exports.rankedCandidateEmails = exports.candidateEmails = exports.stableRowId = exports.valueFromRow = void 0;
+exports.detectCsvHeaderMappings = exports.splitFullName = exports.normalizeCompanyDomain = exports.normalizeDomain = exports.csvEscape = exports.rankedCandidateEmails = exports.candidateEmails = exports.stableRowId = exports.valueFromRow = void 0;
 const node_crypto_1 = require("node:crypto");
+const node_net_1 = require("node:net");
 // Reads a selected source column without guessing column names.
 const valueFromRow = (row, columnName) => {
     if (!columnName)
@@ -100,6 +101,20 @@ const normalizeDomain = (value) => {
     }
 };
 exports.normalizeDomain = normalizeDomain;
+const normalizeCompanyDomain = (value) => {
+    const domain = (0, exports.normalizeDomain)(value);
+    const excluded = [
+        "linkedin.com", "facebook.com", "instagram.com", "twitter.com", "x.com",
+        "tiktok.com", "youtube.com", "google.com", "yelp.com",
+    ];
+    if (!domain || (0, node_net_1.isIP)(domain) || !domain.includes(".") ||
+        !/^(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))*$/.test(domain) ||
+        /\.(local|internal)$/i.test(domain) ||
+        excluded.some((host) => domain === host || domain.endsWith(`.${host}`)))
+        return "";
+    return domain;
+};
+exports.normalizeCompanyDomain = normalizeCompanyDomain;
 const splitFullName = (value) => {
     let cleaned = value
         .replace(/[^a-zA-Z0-9' .-]/g, " ")
@@ -150,6 +165,8 @@ const detectCsvHeaderMappings = (headers) => {
         "company_address",
         "location",
     ]);
+    const phoneColumn = find(["phone", "phone_number", "telephone", "business_phone"]);
+    const categoryColumn = find(["main_category", "category", "industry", "business_category"]);
     const companyNameColumn = find([
         "name",
         "company_name",
@@ -206,6 +223,10 @@ const detectCsvHeaderMappings = (headers) => {
         result.websiteColumn = websiteColumn;
     if (addressColumn)
         result.addressColumn = addressColumn;
+    if (phoneColumn)
+        result.phoneColumn = phoneColumn;
+    if (categoryColumn)
+        result.categoryColumn = categoryColumn;
     if (companyNameColumn)
         result.companyNameColumn = companyNameColumn;
     if (ownerNameColumn)

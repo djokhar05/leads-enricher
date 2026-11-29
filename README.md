@@ -86,6 +86,7 @@ Edit `.env` before starting the service.
 | `LEAD_ENRICHMENT_MIN_FREE_DISK_BYTES` | Disk pause/reject threshold | `1073741824` |
 | `LEAD_ENRICHMENT_RETENTION_DAYS` | Terminal snapshot/file retention | `30` |
 | `LEAD_ENRICHMENT_MAX_UPLOAD_BYTES` | Maximum multipart upload | `5368709120` |
+| `TAVILY_API_KEY` | Tavily API key for opt-in search discovery | Empty |
 
 Provider/finder secrets remain on the enrichment host:
 
@@ -166,12 +167,11 @@ The first CSV row supplies column names. A source row receives:
 - Verification status and reason
 
 Original source columns are preserved in the output before enrichment columns.
-By default, rows without a candidate email are excluded from the output. The
-admin can turn off this filter when creating a job, API clients can set
-`excludeMissingEmail` to `false`, and CLI users can pass
-`--retain-missing-email`. The input file is unchanged, and job progress counts
-all processed rows. A candidate is not necessarily verified: rows with invalid,
-uncertain, or otherwise unverified candidates are still included.
+New admin and HTTP API jobs retain rows without a candidate by default; the
+filter can be enabled when creating a job. CLI jobs exclude them by default;
+pass `--retain-missing-email` to keep them. The input file is unchanged, and
+job progress counts all processed rows. A candidate is not necessarily verified:
+rows with invalid, uncertain, or otherwise unverified candidates are included.
 
 If an email column exists, the supplied address is authoritative. Otherwise,
 the service currently generates ranked patterns such as:
@@ -183,10 +183,52 @@ first@domain
 initiallast@domain
 ```
 
+New HTTP jobs verify at most two generated patterns per row, one at a time,
+stopping after a valid result and preferring it over an earlier invalid result.
+An existing source email is checked rather than generating patterns. The
+verifier provider-call limit is separate from the search limit.
+
 These are candidates, not confirmed mailbox addresses.
 Names that match the mapped company name are not used to generate candidates.
 This only catches matching names; it does not confirm that other names belong
 to the company or that a verified address belongs to the intended person.
+For new HTTP jobs, `business_match_status`, `discovered_first_name`,
+`discovered_last_name`, `person_source_url`, and `person_source_quote` expose
+discovery and its evidence. `matched` is a heuristic, not identity proof.
+The legacy `verified_first_name` and `verified_last_name` columns do not by
+themselves establish that the address is valid or belongs to the person.
+
+## Optional search discovery
+
+The Create Job page offers **Enable LLM search discovery with Tavily**, off by
+default and available when AI is enabled. Configure `TAVILY_API_KEY` and the
+existing AI provider on the enrichment host. If no person is found through
+company-site research, public web search can include company sites, LinkedIn,
+news, and directories. A company name is required; domain, address, phone,
+and category are included when available and sent to Tavily. Matching snippets
+are sent to the AI provider. A public result must contain the company name and
+the mapped domain, exact phone digits, or full address; the AI must return an
+attributable name, role and quote present in the snippet. Company-site evidence
+uses a separate name-and-role heuristic. These checks can miss legitimate
+results and cannot prove that the result refers to the intended business.
+
+At most two basic searches are attempted per combination of company name,
+domain, address, and phone per job; a second search requires a phone or address.
+The job-wide limit defaults to 100 and can be set from 1 to 1,000. Each search
+uses Tavily credits; AI and verifier costs are separate. Attempts are recorded
+before a request, so the count can include a request interrupted before sending.
+Jobs fail visibly when the job limit is reached or search/AI review is
+unavailable. On recovery or a later batch, an exhausted combination may be
+marked `search_attempt_limit_reached_or_interrupted`; previous search results
+are not shared across batches.
+
+Mapped domains are normalized and a small set of social/directory domains is
+excluded from email generation, but the service does not independently confirm
+that a mapped domain belongs to the business or exclude every directory domain.
+Rows without a usable domain can still receive a discovered name, but cannot
+generate a domain-based email. Search snippets and AI quotations are not
+independently verified. Review the original source, mapped domain, name and
+verification status before using an address.
 
 To copy the header and a chosen number of data rows into a new CSV without
 splitting multiline fields, run:
@@ -332,8 +374,8 @@ Malformed CSV behavior depends on parser and column settings:
 - BOM headers are handled
 - Missing/extra column counts are relaxed
 - Missing mapping values produce no candidate
-- Candidate-unavailable rows are omitted by default; when retained, they are
-  marked `not_deep_verified`
+- Candidate-unavailable rows are retained by default in new HTTP jobs and
+  marked `not_deep_verified`; the output filter can omit them
 - Parsing/filesystem/verifier failures mark the job failed
 - Provider rate limits mark the job paused
 - Cancelled jobs retain already-written rows

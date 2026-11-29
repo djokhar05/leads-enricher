@@ -17,10 +17,16 @@ export interface LeadJobSettings {
   companyNameColumn?: string;
   websiteColumn?: string;
   addressColumn?: string;
+  phoneColumn?: string;
+  categoryColumn?: string;
   ownerNameColumn?: string;
   fullNameColumn?: string;
   llmEnabled?: boolean;
   websiteResearchEnabled?: boolean;
+  searchDiscoveryEnabled?: boolean;
+  searchCallLimit?: number;
+  sequentialVerification?: boolean;
+  detailedOutput?: boolean;
   skipUncertainChecks?: boolean;
   excludeMissingEmail: boolean;
 }
@@ -39,6 +45,8 @@ export interface LeadJobState {
   providerChecksCount: number;
   billableChecksCount: number;
   billingUnknownCount?: number;
+  searchRequestsCount?: number;
+  searchAttempts?: Record<string, number>;
   settings?: LeadJobSettings;
   cacheHitCount?: number;
   retryCount?: number;
@@ -85,6 +93,8 @@ export interface LeadRow {
   verificationFromCache?: boolean;
   // Name found by AI discovery; used for candidate generation.
   discoveredName?: { firstName: string; lastName: string };
+  researchEvidence?: { url: string; quote: string };
+  businessMatch?: "matched" | "unconfirmed";
   // Set only when the verified email came from a discovered name, so names
   // already present in the source CSV are not duplicated in the output.
   verifiedName?: { firstName: string; lastName: string };

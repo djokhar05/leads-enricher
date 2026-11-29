@@ -36,13 +36,13 @@ const outputColumns = [
 ];
 // Resumes only accept output written with the current columns. Older output is
 // restarted so every row in a finished file has the same layout.
-const outputHeaderMatches = async (outputPath) => {
+const outputHeaderMatches = async (outputPath, columns) => {
     if (!node_fs_1.default.existsSync(outputPath))
         return false;
     let matches = false;
     const header = node_fs_1.default.createReadStream(outputPath).pipe((0, csv_parse_1.parse)({ bom: true, to: 1 }));
     for await (const record of header) {
-        matches = outputColumns.every((column, index) => record[record.length - outputColumns.length + index] === column);
+        matches = columns.every((column, index) => record[record.length - columns.length + index] === column);
     }
     return matches;
 };
@@ -73,18 +73,29 @@ const mapWithConcurrency = async (items, concurrency, worker) => {
         return [];
     const results = new Array(items.length);
     let nextIndex = 0;
+    let stopped = false;
+    let failure;
     const workers = Array.from({ length: Math.min(Math.max(concurrency, 1), items.length) }, async () => {
-        for (;;) {
+        while (!stopped) {
             const index = nextIndex++;
             if (index >= items.length)
                 return;
-            results[index] = await worker(items[index]);
+            try {
+                results[index] = await worker(items[index]);
+            }
+            catch (error) {
+                if (!stopped)
+                    failure = error;
+                stopped = true;
+            }
         }
     });
     await Promise.all(workers);
+    if (stopped)
+        throw failure;
     return results;
 };
-const applyVerifierResponse = (batch, response) => {
+const applyVerifierResponse = (batch, response, preservePrevious = false) => {
     const byEmail = new Map(response.results.map((result) => [result.email, result]));
     for (const lead of batch) {
         const ranked = lead.rankedCandidates || [];
@@ -101,9 +112,16 @@ const applyVerifierResponse = (batch, response) => {
             entry.result.status !== "provider_failed" &&
             entry.result.status !== "rate_limited" &&
             !(0, suppressions_1.isSuppressed)(entry.candidate.email))
-            .sort((a, b) => b.candidate.score - a.candidate.score);
+            .sort((a, b) => Number(b.result?.status === "valid") - Number(a.result?.status === "valid") ||
+            b.candidate.score - a.candidate.score);
         const selected = verified[0];
         if (selected?.result) {
+            const previous = ranked.find((candidate) => candidate.email === lead.candidateEmail);
+            if (preservePrevious && previous && lead.verificationStatus !== "not_processed" &&
+                (lead.verificationStatus === "valid" ||
+                    (selected.result.status !== "valid" && previous.score >= selected.candidate.score))) {
+                continue;
+            }
             lead.candidateEmail = selected.candidate.email;
             lead.verificationStatus = selected.result.status;
             lead.verificationReason =
@@ -194,6 +212,9 @@ const runLeadJob = async (options) => {
         excludeMissingEmail,
         skipUncertainChecks: options.initialState?.settings?.skipUncertainChecks ?? options.skipUncertainChecks ?? false,
     };
+    const columns = options.detailedOutput
+        ? [...outputColumns, "business_match_status", "discovered_first_name", "discovered_last_name", "person_source_url", "person_source_quote"]
+        : outputColumns;
     console.info("[lead-enrichment] job processing started", {
         jobId: options.id,
         provider: options.provider,
@@ -238,11 +259,18 @@ const runLeadJob = async (options) => {
             companyNameColumn: options.companyNameColumn,
             websiteColumn: options.websiteColumn,
             addressColumn: options.addressColumn,
+            phoneColumn: options.phoneColumn,
+            categoryColumn: options.categoryColumn,
             ownerNameColumn: options.ownerNameColumn,
             fullNameColumn: options.fullNameColumn,
             llmEnabled: options.llmEnabled,
             websiteResearchEnabled: options.websiteResearchEnabled,
+            searchDiscoveryEnabled: options.searchDiscoveryEnabled ?? false,
+            searchCallLimit: options.searchCallLimit ?? 100,
+            sequentialVerification: options.sequentialVerification ?? false,
+            detailedOutput: options.detailedOutput ?? false,
             excludeMissingEmail,
+            skipUncertainChecks: options.skipUncertainChecks,
         },
     });
     try {
@@ -268,7 +296,7 @@ const runLeadJob = async (options) => {
     let pendingBatchProcessed = false;
     if (state.checkpointRow > 0 &&
         node_fs_1.default.existsSync(options.outputPath) &&
-        !(await outputHeaderMatches(options.outputPath))) {
+        !(await outputHeaderMatches(options.outputPath, columns))) {
         // Output from before the verified name columns cannot be appended to safely.
         // Restart from the first row; verifier results already paid for stay on the verifier.
         if (pending)
@@ -377,9 +405,92 @@ const runLeadJob = async (options) => {
             };
             (0, pending_batch_1.savePendingBatch)(options.stateDir, pending);
         }
+        const verifySequentially = async (phase) => {
+            if (!pending)
+                throw new Error("Missing pending enrichment batch");
+            if (!pending.sequential || pending.sequential.phase !== phase) {
+                pending.sequential = {
+                    phase,
+                    round: 0,
+                    rowIds: batch.filter((lead) => lead.verificationStatus === "not_processed" && (lead.rankedCandidates || []).length > 0).map((lead) => lead.rowId),
+                };
+                (0, pending_batch_1.savePendingBatch)(options.stateDir, pending);
+            }
+            const sequence = pending.sequential;
+            while (sequence.round < 2) {
+                throwIfCancelled();
+                const eligible = batch.filter((lead) => sequence.rowIds.includes(lead.rowId) && lead.verificationStatus !== "valid");
+                if (!sequence.emails) {
+                    sequence.emails = [...new Set(eligible.flatMap((lead) => {
+                            const candidate = lead.rankedCandidates?.[sequence.round];
+                            return candidate && !(0, suppressions_1.isSuppressed)(candidate.email) ? [candidate.email] : [];
+                        }))];
+                    if (sequence.emails.length > 0) {
+                        pending.activeRequestId = `${pending.requestId}-${phase}-${sequence.round}`;
+                    }
+                    (0, pending_batch_1.savePendingBatch)(options.stateDir, pending);
+                }
+                if (sequence.emails.length === 0) {
+                    sequence.round += 1;
+                    sequence.emails = undefined;
+                    (0, pending_batch_1.savePendingBatch)(options.stateDir, pending);
+                    continue;
+                }
+                const requestId = pending.activeRequestId;
+                if (!requestId)
+                    throw new Error("Missing verifier request ID for sequential batch");
+                state.currentStage = "verification";
+                state.stageUpdatedAt = new Date().toISOString();
+                state = (0, state_1.saveJobState)(options.stateDir, state);
+                const providerChecksBase = state.providerChecksCount;
+                const billableChecksBase = state.billableChecksCount;
+                const billingUnknownBase = state.billingUnknownCount || 0;
+                const cacheHitBase = state.cacheHitCount || 0;
+                const response = await (0, verifier_client_1.verifyBatch)(options.verifierBaseUrl, options.verifierAuthToken, requestId, options.provider, sequence.emails, Math.max(options.providerCallLimit - providerChecksBase, 0), options.signal, options.skipUncertainChecks, (status) => {
+                    state.providerChecksCount = providerChecksBase + status.providerChecksCount;
+                    state.billableChecksCount = billableChecksBase + status.billableChecksCount;
+                    state.billingUnknownCount = billingUnknownBase + (status.billingUnknownCount || 0);
+                    state.cacheHitCount = cacheHitBase + status.cacheHitCount;
+                    state.currentStage = status.status === "paused" ? "paused" : "verification";
+                    state.stageUpdatedAt = new Date().toISOString();
+                    state = (0, state_1.saveJobState)(options.stateDir, state);
+                });
+                state.providerChecksCount = providerChecksBase + response.providerChecksCount;
+                state.billableChecksCount = billableChecksBase + response.billableChecksCount;
+                state.billingUnknownCount = billingUnknownBase + (response.billingUnknownCount || 0);
+                state.cacheHitCount = cacheHitBase + response.cacheHitCount;
+                throwIfCancelled();
+                if (response.status !== "completed" && response.status !== "cancelled") {
+                    throw new Error("Verifier batch did not complete");
+                }
+                applyVerifierResponse(eligible, response, true);
+                pending.rows = batch;
+                pending.providerChecksCount = state.providerChecksCount;
+                pending.billableChecksCount = state.billableChecksCount;
+                pending.billingUnknownCount = state.billingUnknownCount;
+                pending.cacheHitCount = state.cacheHitCount;
+                if (response.status === "completed") {
+                    pending.completedRequestIds = [...new Set([...(pending.completedRequestIds || []), requestId])];
+                }
+                sequence.round += 1;
+                sequence.emails = undefined;
+                pending.activeRequestId = undefined;
+                (0, pending_batch_1.savePendingBatch)(options.stateDir, pending);
+            }
+            if (phase === "ready")
+                pending.readyVerifierCompleted = true;
+            else
+                pending.researchVerifierCompleted = true;
+            pending.rows = batch;
+            pending.sequential = undefined;
+            (0, pending_batch_1.savePendingBatch)(options.stateDir, pending);
+        };
         // Verify rows that already have source/deterministic candidates before any
         // website research. This keeps useful provider work moving immediately.
-        if (!pending.readyVerifierCompleted) {
+        if (!pending.readyVerifierCompleted && options.sequentialVerification) {
+            await verifySequentially("ready");
+        }
+        else if (!pending.readyVerifierCompleted) {
             const readyCandidates = [
                 ...new Set(batch.flatMap((lead) => lead.verificationStatus === "not_processed"
                     ? (lead.rankedCandidates || [])
@@ -430,20 +541,29 @@ const runLeadJob = async (options) => {
             for (const lead of batch) {
                 if ((lead.rankedCandidates || []).length > 0)
                     continue;
-                const domain = (0, csv_1.normalizeDomain)((options.domainColumn ? String(lead.source[options.domainColumn] || "") : "") ||
-                    (options.websiteColumn ? String(lead.source[options.websiteColumn] || "") : ""));
-                if (!domain)
+                const domainValue = (options.domainColumn ? String(lead.source[options.domainColumn] || "") : "") ||
+                    (options.websiteColumn ? String(lead.source[options.websiteColumn] || "") : "");
+                const domain = options.detailedOutput ? (0, csv_1.normalizeCompanyDomain)(domainValue) : (0, csv_1.normalizeDomain)(domainValue);
+                const company = (0, csv_1.valueFromRow)(lead.source, options.companyNameColumn);
+                if (!domain && (!options.searchDiscoveryEnabled || !company))
                     continue;
-                const leads = domainLeads.get(domain) || [];
+                const key = options.searchDiscoveryEnabled
+                    ? JSON.stringify([domain, company, (0, csv_1.valueFromRow)(lead.source, options.addressColumn), (0, csv_1.valueFromRow)(lead.source, options.phoneColumn)])
+                    : domain;
+                const groupHash = (0, node_crypto_1.createHash)("sha256").update(key).digest("hex");
+                if (pending.researchFinishedGroups?.includes(groupHash))
+                    continue;
+                const group = domainLeads.get(key) || { domain, leads: [] };
+                const leads = group.leads;
                 leads.push(lead);
-                domainLeads.set(domain, leads);
+                domainLeads.set(key, group);
             }
             state.researchedDomains = 0;
             state.totalResearchDomains = domainLeads.size;
             state.currentResearchDomain = undefined;
             state = (0, state_1.saveJobState)(options.stateDir, state);
             let researchedDomains = 0;
-            await mapWithConcurrency([...domainLeads.entries()], 8, async ([domain, leads]) => {
+            await mapWithConcurrency([...domainLeads.entries()], 8, async ([groupKey, { domain, leads }]) => {
                 throwIfCancelled();
                 state.currentStage = "research";
                 state.currentResearchDomain = domain;
@@ -451,8 +571,9 @@ const runLeadJob = async (options) => {
                 state.totalResearchDomains = domainLeads.size;
                 state.stageUpdatedAt = new Date().toISOString();
                 state = (0, state_1.saveJobState)(options.stateDir, state);
-                const cached = (0, domain_cache_1.getDomainCache)(domain);
+                const cached = options.searchDiscoveryEnabled ? undefined : (0, domain_cache_1.getDomainCache)(domain);
                 let discoveredNames = [];
+                let searchEvidence;
                 let tokenCount = 0;
                 let costEstimateUsd = 0;
                 if (cached && typeof cached === "object") {
@@ -464,14 +585,29 @@ const runLeadJob = async (options) => {
                     const companyName = options.companyNameColumn
                         ? (0, csv_1.valueFromRow)(leads[0].source, options.companyNameColumn)
                         : "";
-                    const research = (options.websiteResearchEnabled ?? true)
+                    const research = domain && (options.websiteResearchEnabled ?? true)
                         ? await (0, website_research_1.researchCompanyDomain)(domain, options.signal)
                         : null;
                     throwIfCancelled();
                     const deterministicNames = research
                         ? (0, person_extraction_1.extractDeterministicNames)(research)
                         : [];
-                    const usableDeterministic = deterministicNames.filter((name) => isUsablePersonName(name, companyName));
+                    let usableDeterministic = deterministicNames.filter((name) => isUsablePersonName(name, companyName));
+                    if (options.searchDiscoveryEnabled) {
+                        usableDeterministic = [];
+                        for (const page of research?.pages || []) {
+                            if (!(0, website_research_1.containsCompanyName)(page.text, companyName))
+                                continue;
+                            const name = (0, person_extraction_1.extractTitledNames)(page.text).find((item) => isUsablePersonName(item, companyName));
+                            if (!name)
+                                continue;
+                            const index = page.text.indexOf(name);
+                            const quote = page.text.slice(Math.max(index - 120, 0), index + name.length + 120);
+                            usableDeterministic = [name];
+                            searchEvidence = { name, url: page.url, quote };
+                            break;
+                        }
+                    }
                     let discovered = null;
                     const leadershipText = research ? (0, person_extraction_1.leadershipSnippet)(research.text) : "";
                     if (usableDeterministic.length === 0 && leadershipText) {
@@ -483,9 +619,26 @@ const runLeadJob = async (options) => {
                         }, options.signal);
                     }
                     const sourceText = research?.text ?? "";
-                    const llmNames = (discovered?.names || []).filter((name) => (0, person_extraction_1.appearsInSource)(name, sourceText));
+                    let llmNames = (discovered?.names || []).filter((name) => (0, person_extraction_1.appearsInSource)(name, sourceText));
+                    if (options.searchDiscoveryEnabled) {
+                        llmNames = [];
+                        for (const evidence of discovered?.evidence || []) {
+                            const page = research?.pages?.find((item) => (0, website_research_1.containsCompanyName)(item.text, companyName) &&
+                                (0, person_extraction_1.appearsInSource)(evidence.quote, item.text));
+                            if (!page || !evidence.quote || evidence.quote.length > 500 ||
+                                !(0, person_extraction_1.appearsInSource)(evidence.name, evidence.quote) ||
+                                !/\b(owner|founder|co-founder|ceo|chief executive|president|principal|director|partner)\b/i.test(evidence.quote) ||
+                                !isUsablePersonName(evidence.name, companyName))
+                                continue;
+                            llmNames = [evidence.name];
+                            searchEvidence = { ...evidence, url: page.url };
+                            break;
+                        }
+                    }
                     discoveredNames = [...new Set([...usableDeterministic, ...llmNames])].filter((name) => isUsablePersonName(name, companyName));
-                    (0, domain_cache_1.setDomainCache)(domain, { names: discoveredNames, verifiedAt: Date.now() }, 24 * 60 * 60 * 1000);
+                    if (!options.searchDiscoveryEnabled && domain) {
+                        (0, domain_cache_1.setDomainCache)(domain, { names: discoveredNames, verifiedAt: Date.now() }, 24 * 60 * 60 * 1000);
+                    }
                     if (discovered) {
                         tokenCount = discovered.tokenCount;
                         costEstimateUsd = discovered.costEstimateUsd;
@@ -499,13 +652,106 @@ const runLeadJob = async (options) => {
                         discoveredNames,
                     });
                 }
-                for (const lead of leads)
-                    applyCachedDomainNames(lead, domain, discoveredNames, options);
+                const companyName = options.companyNameColumn
+                    ? (0, csv_1.valueFromRow)(leads[0].source, options.companyNameColumn)
+                    : "";
+                const company = {
+                    name: companyName,
+                    domain,
+                    phone: (0, csv_1.valueFromRow)(leads[0].source, options.phoneColumn),
+                    address: (0, csv_1.valueFromRow)(leads[0].source, options.addressColumn),
+                    category: (0, csv_1.valueFromRow)(leads[0].source, options.categoryColumn),
+                };
+                let interruptedSearch = false;
+                const needsDiscovery = leads.some((lead) => {
+                    const owner = options.ownerNameColumn
+                        ? (0, csv_1.valueFromRow)(lead.source, options.ownerNameColumn)
+                        : (0, csv_1.valueFromRow)(lead.source, options.fullNameColumn);
+                    return !isUsablePersonName(owner, companyName);
+                });
+                if (options.searchDiscoveryEnabled && companyName && discoveredNames.length === 0 && needsDiscovery) {
+                    if (!config_1.config.llmEnabled)
+                        throw new Error("AI must be enabled for search discovery");
+                    if (!config_1.config.tavilyApiKey)
+                        throw new Error("TAVILY_API_KEY is not configured");
+                    if (!pending)
+                        throw new Error("Missing pending enrichment batch");
+                    const searchKey = (0, node_crypto_1.createHash)("sha256").update(groupKey).digest("hex");
+                    pending.searchAttempts ||= {};
+                    const searchAttempts = state.searchAttempts ||= {};
+                    const priorAttempts = Math.max(searchAttempts[searchKey] || 0, pending.searchAttempts[searchKey] || 0);
+                    interruptedSearch = priorAttempts >= 2 || (priorAttempts >= 1 && !company.phone && !company.address);
+                    while ((searchAttempts[searchKey] || priorAttempts) < 2 && discoveredNames.length === 0) {
+                        const attempt = searchAttempts[searchKey] || priorAttempts;
+                        if (attempt === 1 && !company.phone && !company.address)
+                            break;
+                        if ((state.searchRequestsCount || 0) >= (options.searchCallLimit ?? 100)) {
+                            throw new Error("Tavily search request limit reached");
+                        }
+                        state.searchRequestsCount = (state.searchRequestsCount || 0) + 1;
+                        searchAttempts[searchKey] = attempt + 1;
+                        state = (0, state_1.saveJobState)(options.stateDir, state);
+                        pending.searchAttempts[searchKey] = attempt + 1;
+                        (0, pending_batch_1.savePendingBatch)(options.stateDir, pending);
+                        const results = await (0, website_research_1.researchCompanySearch)(company, config_1.config.tavilyApiKey, options.signal, attempt === 1);
+                        for (const result of results) {
+                            if (!(0, website_research_1.matchesBusiness)(result, company))
+                                continue;
+                            const review = await (0, provider_adapters_1.enrichWithLlm)({
+                                domain, companyName, sourceUrl: result.url, sourceText: result.text,
+                            }, options.signal, true);
+                            if (!review)
+                                throw new Error("AI search review unavailable");
+                            state.tokenCount = (state.tokenCount || 0) + review.tokenCount;
+                            state.costEstimateUsd = (state.costEstimateUsd || 0) + review.costEstimateUsd;
+                            const evidence = review.evidence.find(({ name, quote }) => isUsablePersonName(name, companyName) &&
+                                quote.length > 0 && quote.length <= 500 &&
+                                (0, person_extraction_1.appearsInSource)(quote, result.text) &&
+                                (0, person_extraction_1.appearsInSource)(name, quote) &&
+                                (0, website_research_1.containsCompanyName)(quote, companyName) &&
+                                /\b(owner|founder|co-founder|ceo|chief executive|president|principal|director|partner)\b/i.test(quote));
+                            if (evidence) {
+                                discoveredNames = [evidence.name];
+                                searchEvidence = { ...evidence, url: result.url };
+                                break;
+                            }
+                        }
+                    }
+                }
+                for (const lead of leads) {
+                    if (domain)
+                        applyCachedDomainNames(lead, domain, discoveredNames, options);
+                    else {
+                        if (discoveredNames[0]) {
+                            const parts = (0, csv_1.splitFullName)(discoveredNames[0]);
+                            lead.discoveredName = { firstName: parts.firstName, lastName: parts.lastName };
+                        }
+                        lead.verificationStatus = "not_deep_verified";
+                        lead.verificationReason = discoveredNames.length ? "no_company_domain" : "no_name_or_company_domain";
+                    }
+                    if (interruptedSearch && discoveredNames.length === 0) {
+                        lead.verificationReason = "search_attempt_limit_reached_or_interrupted";
+                    }
+                    if (searchEvidence && lead.discoveredName &&
+                        `${lead.discoveredName.firstName} ${lead.discoveredName.lastName}` === searchEvidence.name) {
+                        lead.researchEvidence = { url: searchEvidence.url, quote: searchEvidence.quote };
+                        lead.businessMatch = "matched";
+                    }
+                }
                 researchedDomains += 1;
                 state.tokenCount = (state.tokenCount || 0) + tokenCount;
                 state.costEstimateUsd = (state.costEstimateUsd || 0) + costEstimateUsd;
                 state.researchedDomains = researchedDomains;
                 state.stageUpdatedAt = new Date().toISOString();
+                if (!pending)
+                    throw new Error("Missing pending enrichment batch");
+                pending.rows = batch;
+                pending.tokenCount = state.tokenCount;
+                pending.costEstimateUsd = state.costEstimateUsd;
+                pending.researchFinishedGroups = [
+                    ...new Set([...(pending.researchFinishedGroups || []), (0, node_crypto_1.createHash)("sha256").update(groupKey).digest("hex")]),
+                ];
+                (0, pending_batch_1.savePendingBatch)(options.stateDir, pending);
                 state = (0, state_1.saveJobState)(options.stateDir, state);
             });
             state.currentResearchDomain = undefined;
@@ -524,9 +770,12 @@ const runLeadJob = async (options) => {
                     .filter((email) => !(0, suppressions_1.isSuppressed)(email)))
                 : [])),
         ];
-        if (candidates.length === 0) {
+        if (options.sequentialVerification && !pending.researchVerifierCompleted) {
+            await verifySequentially("research");
+        }
+        else if (candidates.length === 0) {
             for (const lead of batch) {
-                if (lead.verificationStatus)
+                if (lead.verificationStatus !== "not_processed")
                     continue;
                 lead.verificationStatus = "not_deep_verified";
                 lead.verificationReason =
@@ -572,11 +821,6 @@ const runLeadJob = async (options) => {
                 state.stageUpdatedAt = new Date().toISOString();
                 state = (0, state_1.saveJobState)(options.stateDir, state);
             });
-            if (response.status === "completed") {
-                pending.researchVerifierCompleted = true;
-                pending.verifierCompleted = Boolean(pending.readyVerifierCompleted);
-                (0, pending_batch_1.savePendingBatch)(options.stateDir, pending);
-            }
             state.providerChecksCount = providerChecksBase + response.providerChecksCount;
             state.billableChecksCount = billableChecksBase + response.billableChecksCount;
             state.billingUnknownCount =
@@ -584,53 +828,19 @@ const runLeadJob = async (options) => {
             state.cacheHitCount =
                 cacheHitBase + response.cacheHitCount;
             throwIfCancelled();
-            // Match verifier responses by candidate address for in-memory batch joining.
-            // Keep the verifier result separate from source identity; row linkage is retained
-            // by the outer LeadRow record.
-            const byEmail = new Map(response.results.map((result) => [result.email, result]));
-            for (const lead of batch) {
-                const ranked = lead.rankedCandidates || [];
-                if (ranked.some((candidate) => (0, suppressions_1.isSuppressed)(candidate.email))) {
-                    lead.verificationStatus = "not_deep_verified";
-                    lead.verificationReason = "Candidate is suppressed";
-                }
-                const verified = ranked
-                    .map((candidate) => ({
-                    candidate,
-                    result: byEmail.get(candidate.email),
-                }))
-                    .filter((entry) => entry.result &&
-                    entry.result.status !== "provider_failed" &&
-                    entry.result.status !== "rate_limited" &&
-                    !(0, suppressions_1.isSuppressed)(entry.candidate.email))
-                    .sort((a, b) => b.candidate.score - a.candidate.score);
-                const selected = verified[0];
-                if (selected?.result) {
-                    lead.candidateEmail = selected.candidate.email;
-                    lead.verificationStatus = selected.result.status;
-                    lead.verificationReason =
-                        `${selected.result.reason || "Verified candidate"}; score=${selected.candidate.score}; rank=${selected.candidate.provenance}`;
-                    lead.verificationDomain = selected.result.domain;
-                    lead.verificationFromCache = selected.result.fromCache;
-                    // Only AI-discovered names are new information; source-derived names are already in the CSV.
-                    lead.verifiedName = selected.candidate.provenance.startsWith("ai+")
-                        ? lead.discoveredName
-                        : undefined;
-                    const domain = selected.result.domain ||
-                        selected.candidate.email.split("@").at(-1);
-                    if (domain)
-                        (0, domain_cache_1.setDomainCache)(domain, selected.result);
-                }
-                else if (!lead.verificationReason) {
-                    lead.verificationStatus = "not_deep_verified";
-                    lead.verificationReason =
-                        "No ranked candidate produced a usable verification result";
-                }
+            applyVerifierResponse(batch, response);
+            if (response.status === "completed") {
+                pending.researchVerifierCompleted = true;
+                pending.verifierCompleted = Boolean(pending.readyVerifierCompleted);
             }
             pending.rows = batch;
             (0, pending_batch_1.savePendingBatch)(options.stateDir, pending);
         }
         for (const lead of batch) {
+            if (lead.verificationStatus === "not_processed") {
+                lead.verificationStatus = "not_deep_verified";
+                lead.verificationReason = lead.candidateEmail ? "no_usable_verification_result" : "no_candidate_generated";
+            }
             if (excludeMissingEmail && !lead.candidateEmail)
                 continue;
             // Preserve source columns and append enrichment fields, never rewriting input.
@@ -640,9 +850,21 @@ const runLeadJob = async (options) => {
                 lead.rowId,
                 lead.candidateEmail || "",
                 lead.verificationStatus,
-                lead.verificationReason || "",
+                [
+                    lead.verificationReason || "",
+                    lead.researchEvidence
+                        ? `Research source: ${lead.researchEvidence.url}; evidence: ${lead.researchEvidence.quote}`
+                        : "",
+                ].filter(Boolean).join("; "),
                 lead.verifiedName?.firstName || "",
                 lead.verifiedName?.lastName || "",
+                ...(options.detailedOutput ? [
+                    lead.businessMatch || "unconfirmed",
+                    lead.discoveredName?.firstName || "",
+                    lead.discoveredName?.lastName || "",
+                    lead.researchEvidence?.url || "",
+                    lead.researchEvidence?.quote || "",
+                ] : []),
             ];
             await writeOutput(`${line.map(csv_1.csvEscape).join(",")}\n`);
         }
@@ -665,7 +887,7 @@ const runLeadJob = async (options) => {
             // New jobs write the combined source/enrichment header before processing rows.
             // Resumed jobs have this flag set already and skip header generation.
             if (!headerWritten) {
-                output.write(`${[...headers, ...outputColumns].map(csv_1.csvEscape).join(",")}\n`);
+                output.write(`${[...headers, ...columns].map(csv_1.csvEscape).join(",")}\n`);
                 headerWritten = true;
             }
             if (rowNumber <= state.checkpointRow)
@@ -673,7 +895,11 @@ const runLeadJob = async (options) => {
             // Candidate discovery stays separate from verification. Only one pattern
             // candidate is selected per row in this first implementation.
             // A supplied email wins; otherwise name/domain patterns are generated.
-            let rankedCandidates = (0, csv_1.rankedCandidateEmails)(record, options.emailColumn, options.firstNameColumn, options.lastNameColumn, options.domainColumn, options.fullNameColumn);
+            const domainColumn = options.domainColumn || (options.detailedOutput ? options.websiteColumn : undefined);
+            const candidateRecord = options.detailedOutput && domainColumn
+                ? { ...record, [domainColumn]: (0, csv_1.normalizeCompanyDomain)((0, csv_1.valueFromRow)(record, domainColumn)) }
+                : record;
+            let rankedCandidates = (0, csv_1.rankedCandidateEmails)(candidateRecord, options.emailColumn, options.firstNameColumn, options.lastNameColumn, domainColumn, options.fullNameColumn);
             if (rankedCandidates[0]?.provenance !== "source-email") {
                 const sourceFirstName = (0, csv_1.valueFromRow)(record, options.firstNameColumn);
                 const sourceLastName = (0, csv_1.valueFromRow)(record, options.lastNameColumn);

@@ -23,7 +23,22 @@ export interface PendingBatch {
   researchCompleted?: boolean;
   researchVerifierCompleted?: boolean;
   researchRequestId?: string;
+  activeRequestId?: string;
+  completedRequestIds?: string[];
+  searchAttempts?: Record<string, number>;
+  researchFinishedGroups?: string[];
+  sequential?: {
+    phase: "ready" | "research";
+    round: number;
+    rowIds: string[];
+    emails?: string[];
+  };
 }
+
+export const pendingRequestId = (batch: PendingBatch): string =>
+  batch.activeRequestId ||
+  (batch.readyVerifierCompleted && !batch.researchVerifierCompleted && batch.researchRequestId) ||
+  batch.requestId;
 
 const location = (directory: string, jobId: string): string => {
   const name = createHash("sha256").update(jobId).digest("hex");
@@ -49,6 +64,22 @@ export const loadPendingBatch = (directory: string, jobId: string): PendingBatch
       [batch.providerChecksCount, batch.billableChecksCount, batch.billingUnknownCount, batch.cacheHitCount]
         .some((value) => value !== undefined && (!Number.isSafeInteger(value) || value < 0)) ||
       (batch.verifierCompleted !== undefined && typeof batch.verifierCompleted !== "boolean") ||
+      (batch.activeRequestId !== undefined && typeof batch.activeRequestId !== "string") ||
+      (batch.completedRequestIds !== undefined &&
+        (!Array.isArray(batch.completedRequestIds) || batch.completedRequestIds.some((id) => typeof id !== "string" || !id))) ||
+      (batch.searchAttempts !== undefined &&
+        (typeof batch.searchAttempts !== "object" || batch.searchAttempts === null ||
+          Object.values(batch.searchAttempts).some((count) => !Number.isSafeInteger(count) || count < 0 || count > 2))) ||
+      (batch.researchFinishedGroups !== undefined &&
+        (!Array.isArray(batch.researchFinishedGroups) ||
+          batch.researchFinishedGroups.some((key) => typeof key !== "string"))) ||
+      (batch.sequential !== undefined &&
+        (!["ready", "research"].includes(batch.sequential.phase) ||
+          !Number.isSafeInteger(batch.sequential.round) || batch.sequential.round < 0 ||
+          !Array.isArray(batch.sequential.rowIds) ||
+          batch.sequential.rowIds.some((id) => typeof id !== "string") ||
+          (batch.sequential.emails !== undefined &&
+            (!Array.isArray(batch.sequential.emails) || batch.sequential.emails.some((email) => typeof email !== "string"))))) ||
       !Array.isArray(batch.rows) || batch.rows.length !== batch.endRow - batch.startRow + 1) {
     throw new Error("Invalid saved enrichment batch; operator review required");
   }
@@ -81,24 +112,28 @@ export const deletePendingBatch = (directory: string, jobId: string): void => {
 };
 
 export const completePendingBatch = (directory: string, batch: PendingBatch): void => {
-  if (batch.verifierCompleted) {
+  const completedIds = new Set(batch.completedRequestIds || []);
+  if (batch.verifierCompleted) completedIds.add(batch.requestId);
+  if (completedIds.size > 0) {
     const folder = path.join(directory, "batch-acknowledgements");
     fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
     fs.chmodSync(folder, 0o700);
     syncDirectory(directory);
-    const name = createHash("sha256").update(batch.requestId).digest("hex");
-    const filename = path.join(folder, `${name}.json`);
-    if (!fs.existsSync(filename)) {
-      const temporary = `${filename}.${randomUUID()}.tmp`;
-      const fd = fs.openSync(temporary, "wx", 0o600);
-      try {
-        fs.writeFileSync(fd, JSON.stringify({ requestId: batch.requestId, jobId: batch.jobId }));
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
+    for (const requestId of completedIds) {
+      const name = createHash("sha256").update(requestId).digest("hex");
+      const filename = path.join(folder, `${name}.json`);
+      if (!fs.existsSync(filename)) {
+        const temporary = `${filename}.${randomUUID()}.tmp`;
+        const fd = fs.openSync(temporary, "wx", 0o600);
+        try {
+          fs.writeFileSync(fd, JSON.stringify({ requestId, jobId: batch.jobId }));
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+        fs.renameSync(temporary, filename);
+        syncDirectory(folder);
       }
-      fs.renameSync(temporary, filename);
-      syncDirectory(folder);
     }
   }
   deletePendingBatch(directory, batch.jobId);

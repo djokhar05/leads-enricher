@@ -66,6 +66,7 @@ export const config = {
   ),
   finderBaseUrl: process.env.LEAD_FINDER_BASE_URL?.trim() || "",
   finderAuthToken: process.env.LEAD_FINDER_AUTH_TOKEN?.trim() || "",
+  tavilyApiKey: process.env.TAVILY_API_KEY?.trim() || "",
   llmBaseUrl: process.env.LEAD_LLM_BASE_URL?.trim() || "",
   llmApiKey: process.env.LEAD_LLM_API_KEY?.trim() || "",
   llmModel:

@@ -8,8 +8,9 @@ import { config } from "../src/config";
 import { runLeadJob, VERIFIER_REVIEW_REQUIRED } from "../src/job";
 import { enrichWithLlm } from "../src/provider-adapters";
 import { rankedCandidateEmails, stableRowId } from "../src/csv";
-import { loadPendingBatch, reconcileBatchAcknowledgements, savePendingBatch } from "../src/pending-batch";
+import { loadPendingBatch, pendingRequestId, reconcileBatchAcknowledgements, savePendingBatch } from "../src/pending-batch";
 import { saveJobState } from "../src/state";
+import { clearDomainCache } from "../src/domain-cache";
 import type { LeadJobState } from "../src/types";
 
 const batchResponder = (
@@ -28,6 +29,313 @@ const batchResponder = (
     return new Response(JSON.stringify({ ...result, requestId, status: "completed" }));
   };
 };
+
+test("sequential verification stops after a valid candidate and prefers a later valid result", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lead-sequential-"));
+  const oldAuditDir = config.auditDir;
+  config.auditDir = path.join(directory, "audit");
+  t.after(() => {
+    config.auditDir = oldAuditDir;
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const inputPath = path.join(directory, "input.csv");
+  const outputPath = path.join(directory, "output.csv");
+  fs.writeFileSync(inputPath, "first,last,domain\nJane,Smith,example.test\nJohn,Doe,example.test\n");
+  const requests: string[][] = [];
+  t.mock.method(globalThis, "fetch", batchResponder((request) => {
+    requests.push(request.emails);
+    return {
+      provider: "builtin",
+      results: request.emails.map((email) => ({
+        email,
+        status: email === "jane.smith@example.test" ? "invalid" : "valid",
+        reason: "test", fromCache: false, billable: true,
+      })),
+      providerChecksCount: request.emails.length,
+      billableChecksCount: request.emails.length,
+      cacheHitCount: 0,
+    };
+  }));
+  const state = await runLeadJob({
+    id: "sequential", inputPath, outputPath, stateDir: path.join(directory, "jobs"),
+    provider: "builtin", providerCallLimit: 10, batchSize: 10,
+    verifierBaseUrl: "http://verifier", verifierAuthToken: "",
+    firstNameColumn: "first", lastNameColumn: "last", domainColumn: "domain",
+    sequentialVerification: true,
+  });
+  assert.equal(state.status, "completed");
+  assert.deepEqual(requests, [
+    ["jane.smith@example.test", "john.doe@example.test"],
+    ["jane_smith@example.test"],
+  ]);
+  const rows: Array<Record<string, string>> = parse(fs.readFileSync(outputPath), { columns: true });
+  assert.equal(rows[0].candidate_email, "jane_smith@example.test");
+  assert.equal(rows[0].verification_status, "valid");
+  assert.equal(rows[1].candidate_email, "john.doe@example.test");
+  assert.equal(state.providerChecksCount, 3);
+  assert.equal(fs.readdirSync(path.join(directory, "jobs", "batch-acknowledgements")).length, 2);
+});
+
+test("sequential recovery reuses the active request and retains completed round counts", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lead-sequential-recovery-"));
+  const oldAuditDir = config.auditDir;
+  config.auditDir = path.join(directory, "audit");
+  t.after(() => {
+    config.auditDir = oldAuditDir;
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const inputPath = path.join(directory, "input.csv");
+  const outputPath = path.join(directory, "output.csv");
+  const stateDir = path.join(directory, "jobs");
+  fs.writeFileSync(inputPath, "first,last,domain\nJane,Smith,example.test\n");
+  let reconnect = false;
+  const requests: string[] = [];
+  const verifier = batchResponder((request) => ({
+    provider: "builtin",
+    results: request.emails.map((email) => ({
+      email, status: email.includes("_") ? "valid" : "invalid",
+      fromCache: false, billable: true,
+    })),
+    providerChecksCount: request.emails.length,
+    billableChecksCount: request.emails.length,
+    cacheHitCount: 0,
+  }));
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    if (init?.method === "POST") {
+      const request = JSON.parse(String(init.body)) as { requestId: string };
+      requests.push(request.requestId);
+      if (request.requestId.endsWith("-ready-1") && !reconnect) return new Response(null, { status: 409 });
+    }
+    return verifier(input, init);
+  });
+  const options = {
+    id: "sequential-recovery", inputPath, outputPath, stateDir, provider: "builtin",
+    providerCallLimit: 10, batchSize: 10, verifierBaseUrl: "http://verifier",
+    verifierAuthToken: "", firstNameColumn: "first", lastNameColumn: "last",
+    domainColumn: "domain", sequentialVerification: true,
+  };
+  const paused = await runLeadJob(options);
+  assert.equal(paused.status, "paused");
+  const savedBatch = loadPendingBatch(stateDir, paused.id);
+  assert.ok(savedBatch);
+  assert.ok(savedBatch.activeRequestId?.endsWith("-ready-1"));
+  assert.equal(pendingRequestId(savedBatch), savedBatch.activeRequestId);
+  assert.equal(savedBatch.completedRequestIds?.length, 1);
+  reconnect = true;
+  const completed = await runLeadJob({ ...options, initialState: paused });
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.providerChecksCount, 2);
+  assert.deepEqual(requests, [requests[0], savedBatch.activeRequestId, savedBatch.activeRequestId]);
+  const rows: Array<Record<string, string>> = parse(fs.readFileSync(outputPath), { columns: true });
+  assert.equal(rows[0].candidate_email, "jane_smith@example.test");
+  assert.equal(rows[0].verification_status, "valid");
+});
+
+test("phone corroborates a public person result even when a company domain is missing", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lead-phone-search-"));
+  const previous = {
+    audit: config.auditDir, enabled: config.llmEnabled, provider: config.llmProvider,
+    key: config.llmApiKey, base: config.llmBaseUrl,
+    fallback: config.llmFallbackApiKey, tavily: config.tavilyApiKey,
+  };
+  config.auditDir = path.join(directory, "audit");
+  config.llmEnabled = true;
+  config.llmProvider = "gemini";
+  config.llmApiKey = "ai-key";
+  config.llmBaseUrl = "http://ai.test";
+  config.llmFallbackApiKey = "";
+  config.tavilyApiKey = "search-key";
+  t.after(() => {
+    config.auditDir = previous.audit;
+    config.llmEnabled = previous.enabled;
+    config.llmProvider = previous.provider;
+    config.llmApiKey = previous.key;
+    config.llmBaseUrl = previous.base;
+    config.llmFallbackApiKey = previous.fallback;
+    config.tavilyApiKey = previous.tavily;
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const inputPath = path.join(directory, "input.csv");
+  const outputPath = path.join(directory, "output.csv");
+  fs.writeFileSync(inputPath, "company,website,phone\nAcme,,5551234567\nAcme,,9999999999\n");
+  let searches = 0;
+  let emptyResults = false;
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const url = String(input);
+    if (url === "https://api.tavily.com/search") {
+      searches += 1;
+      if (emptyResults) return Response.json({ results: [] });
+      return Response.json({ results: [{
+        url: "https://linkedin.com/in/jane", title: "Acme",
+        content: "Jane Smith is founder of Acme. Phone 555-123-4567.",
+      }] });
+    }
+    if (url.startsWith("http://ai.test")) {
+      return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({
+        names: [{ firstName: "Jane", lastName: "Smith", source: "Jane Smith is founder of Acme." }],
+      }) }] } }] });
+    }
+    throw new Error("Unexpected network request");
+  });
+  const state = await runLeadJob({
+    id: "phone-search", inputPath, outputPath, stateDir: path.join(directory, "jobs"),
+    provider: "builtin", providerCallLimit: 10, batchSize: 10,
+    verifierBaseUrl: "http://verifier", verifierAuthToken: "",
+    companyNameColumn: "company", websiteColumn: "website", phoneColumn: "phone",
+    llmEnabled: true, websiteResearchEnabled: false, searchDiscoveryEnabled: true,
+    searchCallLimit: 4, detailedOutput: true, sequentialVerification: true, excludeMissingEmail: false,
+  });
+  assert.equal(state.status, "completed");
+  assert.equal(searches, 3);
+  const rows: Array<Record<string, string>> = parse(fs.readFileSync(outputPath), { columns: true });
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].business_match_status, "matched");
+  assert.equal(rows[0].discovered_first_name, "Jane");
+  assert.equal(rows[0].discovered_last_name, "Smith");
+  assert.equal(rows[0].person_source_url, "https://linkedin.com/in/jane");
+  assert.equal(rows[0].candidate_email, "");
+  assert.equal(rows[0].verification_reason, "no_company_domain; Research source: https://linkedin.com/in/jane; evidence: Jane Smith is founder of Acme.");
+  assert.equal(rows[1].business_match_status, "unconfirmed");
+  assert.equal(rows[1].discovered_first_name, "");
+
+  emptyResults = true;
+  searches = 0;
+  fs.writeFileSync(inputPath, "company,website,phone\nAcme,,5551234567\nAcme,,5551234567\nAcme,,5551234567\n");
+  const repeated = await runLeadJob({
+    id: "repeated-business", inputPath, outputPath, stateDir: path.join(directory, "jobs"),
+    provider: "builtin", providerCallLimit: 10, batchSize: 1,
+    verifierBaseUrl: "http://verifier", verifierAuthToken: "",
+    companyNameColumn: "company", websiteColumn: "website", phoneColumn: "phone",
+    llmEnabled: true, websiteResearchEnabled: false, searchDiscoveryEnabled: true,
+    searchCallLimit: 10, detailedOutput: true, sequentialVerification: true, excludeMissingEmail: false,
+  });
+  assert.equal(repeated.status, "completed");
+  assert.equal(searches, 2);
+  const repeatedRows: Array<Record<string, string>> = parse(fs.readFileSync(outputPath), { columns: true });
+  assert.equal(repeatedRows[1].verification_reason, "search_attempt_limit_reached_or_interrupted");
+  assert.equal(repeatedRows[2].verification_reason, "search_attempt_limit_reached_or_interrupted");
+});
+
+test("opt-in search reviews source evidence and preserves its request limit on resume", async (t) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lead-search-test-"));
+    const previous = {
+      auditDir: config.auditDir, enabled: config.llmEnabled, provider: config.llmProvider,
+      key: config.llmApiKey, baseUrl: config.llmBaseUrl,
+      fallbackKey: config.llmFallbackApiKey, tavilyKey: config.tavilyApiKey,
+    };
+    config.auditDir = path.join(directory, "audit");
+    config.llmEnabled = true;
+    config.llmProvider = "gemini";
+    config.llmApiKey = "ai-key";
+    config.llmBaseUrl = "http://ai.test";
+    config.llmFallbackApiKey = "";
+    config.tavilyApiKey = "tavily-key";
+    clearDomainCache();
+    t.after(() => {
+      config.auditDir = previous.auditDir;
+      config.llmEnabled = previous.enabled;
+      config.llmProvider = previous.provider;
+      config.llmApiKey = previous.key;
+      config.llmBaseUrl = previous.baseUrl;
+      config.llmFallbackApiKey = previous.fallbackKey;
+      config.tavilyApiKey = previous.tavilyKey;
+      clearDomainCache();
+      fs.rmSync(directory, { recursive: true, force: true });
+    });
+    const inputPath = path.join(directory, "input.csv");
+    fs.writeFileSync(inputPath, "company,website\nAcme,search-company.test\n");
+    let searchCalls = 0;
+    let quote = "Jane Smith is the founder of Acme.";
+    const verifier = batchResponder((request) => ({
+      provider: "builtin",
+      results: request.emails.map((email) => ({
+        email, status: "valid", reason: "accepted", fromCache: false, billable: true,
+      })),
+      providerChecksCount: request.emails.length,
+      billableChecksCount: request.emails.length,
+      cacheHitCount: 0,
+    }));
+    t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const url = String(input);
+      if (url === "https://api.tavily.com/search") {
+        searchCalls += 1;
+        return new Response(JSON.stringify({ results: [{
+          url: "https://search-company.test/people",
+          content: "Jane Smith is the founder of Acme.",
+        }] }));
+      }
+      if (url.startsWith("http://ai.test")) {
+        if (quote === "invalid-json") {
+          return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: "invalid" }] } }] }));
+        }
+        return new Response(JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({
+            names: [{ firstName: "Jane", lastName: "Smith", source: quote }],
+          }) }] } }],
+        }));
+      }
+      return verifier(input, init);
+    });
+    const options = {
+      inputPath, stateDir: path.join(directory, "jobs"), provider: "builtin",
+      providerCallLimit: 10, batchSize: 10, verifierBaseUrl: "http://verifier",
+      verifierAuthToken: "", companyNameColumn: "company", websiteColumn: "website",
+      llmEnabled: true, websiteResearchEnabled: false, excludeMissingEmail: false,
+    };
+    const disabled = await runLeadJob({ ...options, id: "disabled", outputPath: path.join(directory, "disabled.csv") });
+    assert.equal(disabled.status, "completed");
+    assert.equal(searchCalls, 0);
+
+    const enabled = await runLeadJob({
+      ...options, id: "enabled", outputPath: path.join(directory, "enabled.csv"),
+      searchDiscoveryEnabled: true, searchCallLimit: 1,
+    });
+    assert.equal(enabled.status, "completed");
+    assert.equal(enabled.searchRequestsCount, 1);
+    assert.equal(enabled.settings?.searchDiscoveryEnabled, true);
+    const rows: Array<Record<string, string>> = parse(fs.readFileSync(path.join(directory, "enabled.csv")), { columns: true });
+    assert.equal(rows[0].candidate_email, "jane.smith@search-company.test");
+    assert.match(rows[0].verification_reason, /https:\/\/search-company\.test\/people/);
+    assert.match(rows[0].verification_reason, /Jane Smith is the founder of Acme/);
+
+    quote = "Jane Smith is the CEO of another company.";
+    const invalid = await runLeadJob({
+      ...options, id: "invalid", outputPath: path.join(directory, "invalid.csv"),
+      searchDiscoveryEnabled: true, searchCallLimit: 1,
+    });
+    assert.equal(invalid.status, "completed");
+    const invalidRows: Array<Record<string, string>> = parse(fs.readFileSync(path.join(directory, "invalid.csv")), { columns: true });
+    assert.equal(invalidRows[0].candidate_email, "");
+
+    quote = "invalid-json";
+    const invalidResponse = await runLeadJob({
+      ...options, id: "invalid-response", outputPath: path.join(directory, "invalid-response.csv"),
+      searchDiscoveryEnabled: true, searchCallLimit: 1,
+    });
+    assert.equal(invalidResponse.status, "failed");
+    assert.match(invalidResponse.error || "", /AI search review unavailable/);
+    const resumed = await runLeadJob({
+      ...options, id: "invalid-response", outputPath: path.join(directory, "invalid-response.csv"),
+      initialState: invalidResponse,
+    });
+    assert.equal(resumed.status, "completed");
+    const resumedRows: Array<Record<string, string>> = parse(fs.readFileSync(path.join(directory, "invalid-response.csv")), { columns: true });
+    assert.equal(resumedRows[0].verification_reason, "search_attempt_limit_reached_or_interrupted");
+
+    const limited = await runLeadJob({
+      ...options, id: "limited", outputPath: path.join(directory, "limited.csv"),
+      initialState: {
+        id: "limited", status: "failed", inputPath, outputPath: path.join(directory, "limited.csv"),
+        provider: "builtin", checkpointRow: 0, processedRows: 0, totalRows: 1,
+        providerChecksCount: 0, billableChecksCount: 0, searchRequestsCount: 1,
+        createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+        settings: { ...options, searchDiscoveryEnabled: true, searchCallLimit: 1 },
+      },
+    });
+    assert.equal(limited.status, "failed");
+    assert.match(limited.error || "", /search request limit reached/);
+    assert.equal(searchCalls, 3);
+  });
 
 test("acknowledgements wait for durable checkpoints and survive a failed delivery", async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lead-ack-test-"));
@@ -63,6 +371,34 @@ test("acknowledgements wait for durable checkpoints and survive a failed deliver
   await reconcileBatchAcknowledgements(directory, "http://verifier", "");
   assert.equal(requests, 2);
   assert.equal(fs.readdirSync(path.join(directory, "batch-acknowledgements")).length, 0);
+});
+
+test("sequential verifier rounds are acknowledged only after the output checkpoint", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lead-round-ack-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const state: LeadJobState = {
+    id: "round-ack", status: "processing", inputPath: "input", outputPath: "output",
+    provider: "builtin", checkpointRow: 0, totalRows: 1, processedRows: 0,
+    providerChecksCount: 2, billableChecksCount: 2, createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  saveJobState(directory, state);
+  savePendingBatch(directory, {
+    version: 1, jobId: state.id, requestId: "batch", startRow: 1, endRow: 1,
+    outputOffset: 0, completedRequestIds: ["batch-ready-0", "batch-ready-1"],
+    rows: [{ rowId: "row", source: {}, verificationStatus: "valid", provenance: [] }],
+  });
+  const acknowledged: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0]) => {
+    acknowledged.push(decodeURIComponent(new URL(String(input)).pathname.split("/").at(-2) || ""));
+    return new Response(null, { status: 204 });
+  });
+  await reconcileBatchAcknowledgements(directory, "http://verifier", "");
+  assert.deepEqual(acknowledged, []);
+  saveJobState(directory, { ...state, checkpointRow: 1, processedRows: 1 });
+  await reconcileBatchAcknowledgements(directory, "http://verifier", "");
+  assert.deepEqual(acknowledged.sort(), ["batch-ready-0", "batch-ready-1"]);
+  assert.equal(loadPendingBatch(directory, state.id), undefined);
 });
 
 test("new output omits verification metadata while preserving source values", async (t) => {
@@ -633,7 +969,8 @@ test("cancelling an AI request does not start the fallback provider", async (t) 
   assert.equal(calls, 1);
 });
 
-test("cancellation stops verification and preserves partial provider counts", async (t) => {
+for (const sequentialVerification of [false, true]) {
+test(`cancellation preserves partial provider counts with sequential verification ${sequentialVerification}`, async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lead-job-test-"));
   const previousAuditDir = config.auditDir;
   config.auditDir = path.join(directory, "audit");
@@ -685,6 +1022,7 @@ test("cancellation stops verification and preserves partial provider counts", as
     verifierBaseUrl: "http://localhost",
     verifierAuthToken: "",
     emailColumn: "email",
+    sequentialVerification,
     signal: controller.signal,
   });
   await requestStarted;
@@ -717,3 +1055,4 @@ test("cancellation stops verification and preserves partial provider counts", as
   assert.equal(rows[1][3], "valid");
   assert.equal(rows[2][3], "not_deep_verified");
 });
+}

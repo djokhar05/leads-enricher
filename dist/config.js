@@ -36,6 +36,7 @@ exports.config = {
     maxUploadBytes: integer("LEAD_ENRICHMENT_MAX_UPLOAD_BYTES", 5 * 1024 * 1024 * 1024, 1),
     finderBaseUrl: process.env.LEAD_FINDER_BASE_URL?.trim() || "",
     finderAuthToken: process.env.LEAD_FINDER_AUTH_TOKEN?.trim() || "",
+    tavilyApiKey: process.env.TAVILY_API_KEY?.trim() || "",
     llmBaseUrl: process.env.LEAD_LLM_BASE_URL?.trim() || "",
     llmApiKey: process.env.LEAD_LLM_API_KEY?.trim() || "",
     llmModel: process.env.LEAD_LLM_MODEL?.trim() || "gemini-3.5-flash-lite",

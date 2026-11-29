@@ -168,7 +168,7 @@ exports.app.get("/jobs", async (_req, res) => {
         if (!pending)
             continue;
         try {
-            const response = await fetch(`${verifierBaseUrl.replace(/\/$/, "")}/api/batches/${encodeURIComponent(pending.requestId)}`, {
+            const response = await fetch(`${verifierBaseUrl.replace(/\/$/, "")}/api/batches/${encodeURIComponent((0, pending_batch_1.pendingRequestId)(pending))}`, {
                 headers: verifierAuthToken ? { Authorization: `Bearer ${verifierAuthToken}` } : {},
                 signal: AbortSignal.timeout(5_000),
             });
@@ -235,6 +235,15 @@ exports.app.post("/jobs", (req, res) => {
         res.status(400).json({ error: "skipUncertainChecks must be a boolean" });
         return;
     }
+    if (body.searchDiscoveryEnabled !== undefined && typeof body.searchDiscoveryEnabled !== "boolean") {
+        res.status(400).json({ error: "searchDiscoveryEnabled must be a boolean" });
+        return;
+    }
+    if (body.searchCallLimit !== undefined &&
+        (!Number.isInteger(body.searchCallLimit) || body.searchCallLimit < 1 || body.searchCallLimit > 1000)) {
+        res.status(400).json({ error: "searchCallLimit must be an integer from 1 to 1000" });
+        return;
+    }
     if (!body.inputPath) {
         res.status(400).json({ error: "inputPath is required" });
         return;
@@ -298,15 +307,31 @@ exports.app.post("/jobs", (req, res) => {
         companyNameColumn: body.companyNameColumn,
         websiteColumn: body.websiteColumn,
         addressColumn: body.addressColumn,
+        phoneColumn: body.phoneColumn,
+        categoryColumn: body.categoryColumn,
         ownerNameColumn: body.ownerNameColumn,
         fullNameColumn: body.fullNameColumn,
         llmEnabled: typeof body.llmEnabled === "boolean" ? body.llmEnabled : config_1.config.llmEnabled,
         websiteResearchEnabled: typeof body.websiteResearchEnabled === "boolean"
             ? body.websiteResearchEnabled
             : config_1.config.llmWebsiteResearchEnabled,
-        excludeMissingEmail: body.excludeMissingEmail ?? true,
+        searchDiscoveryEnabled: body.searchDiscoveryEnabled ?? false,
+        searchCallLimit: body.searchCallLimit ?? 100,
+        sequentialVerification: true,
+        detailedOutput: true,
+        excludeMissingEmail: body.excludeMissingEmail ?? false,
         skipUncertainChecks: body.skipUncertainChecks ?? false,
     };
+    if (settings.searchDiscoveryEnabled) {
+        if (!settings.llmEnabled || !config_1.config.llmEnabled || (!config_1.config.llmApiKey && !config_1.config.llmFallbackApiKey)) {
+            res.status(400).json({ error: "Enable and configure AI to use search discovery" });
+            return;
+        }
+        if (!config_1.config.tavilyApiKey) {
+            res.status(400).json({ error: "TAVILY_API_KEY is not configured on the enrichment service" });
+            return;
+        }
+    }
     const initial = {
         id,
         status: "queued",
@@ -458,19 +483,19 @@ exports.app.get("/jobs/:jobId/review", async (req, res) => {
         return;
     }
     try {
-        const response = await fetch(`${verifierBaseUrl.replace(/\/$/, "")}/api/batches/${encodeURIComponent(pending.requestId)}/review`, {
+        const response = await fetch(`${verifierBaseUrl.replace(/\/$/, "")}/api/batches/${encodeURIComponent((0, pending_batch_1.pendingRequestId)(pending))}/review`, {
             headers: verifierAuthToken ? { Authorization: `Bearer ${verifierAuthToken}` } : {},
             signal: AbortSignal.timeout(10_000),
         });
         if (response.status === 409) {
-            const statusResponse = await fetch(`${verifierBaseUrl.replace(/\/$/, "")}/api/batches/${encodeURIComponent(pending.requestId)}`, {
+            const statusResponse = await fetch(`${verifierBaseUrl.replace(/\/$/, "")}/api/batches/${encodeURIComponent((0, pending_batch_1.pendingRequestId)(pending))}`, {
                 headers: verifierAuthToken ? { Authorization: `Bearer ${verifierAuthToken}` } : {},
                 signal: AbortSignal.timeout(10_000),
             });
             if (statusResponse.ok) {
                 const status = await statusResponse.json();
                 if (typeof status === "object" && status !== null &&
-                    "requestId" in status && status.requestId === pending.requestId &&
+                    "requestId" in status && status.requestId === (0, pending_batch_1.pendingRequestId)(pending) &&
                     "status" in status && typeof status.status === "string" &&
                     ["queued", "processing", "completed", "cancelled"].includes(status.status)) {
                     res.json({ status: "reconnect" });
@@ -508,7 +533,7 @@ exports.app.post("/jobs/:jobId/review", async (req, res) => {
         return;
     }
     try {
-        const response = await fetch(`${verifierBaseUrl.replace(/\/$/, "")}/api/batches/${encodeURIComponent(pending.requestId)}/review`, {
+        const response = await fetch(`${verifierBaseUrl.replace(/\/$/, "")}/api/batches/${encodeURIComponent((0, pending_batch_1.pendingRequestId)(pending))}/review`, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
@@ -520,7 +545,7 @@ exports.app.post("/jobs/:jobId/review", async (req, res) => {
         const payload = await response.json();
         if (!response.ok) {
             console.warn("[lead-enrichment] verifier rejected batch review", {
-                jobId, requestId: pending.requestId, httpStatus: response.status,
+                jobId, requestId: (0, pending_batch_1.pendingRequestId)(pending), httpStatus: response.status,
             });
             res.status(response.status).json(payload);
             return;
@@ -610,17 +635,17 @@ exports.app.post("/jobs/:jobId/resume", async (req, res) => {
             return;
         }
         try {
-            const response = await fetch(`${verifierBaseUrl.replace(/\/$/, "")}/api/batches/${encodeURIComponent(pending.requestId)}`, {
+            const response = await fetch(`${verifierBaseUrl.replace(/\/$/, "")}/api/batches/${encodeURIComponent((0, pending_batch_1.pendingRequestId)(pending))}`, {
                 headers: verifierAuthToken ? { Authorization: `Bearer ${verifierAuthToken}` } : {},
                 signal: AbortSignal.timeout(10_000),
             });
             const batch = await response.json();
             if (!response.ok || typeof batch !== "object" || batch === null ||
-                !("requestId" in batch) || batch.requestId !== pending.requestId ||
+                !("requestId" in batch) || batch.requestId !== (0, pending_batch_1.pendingRequestId)(pending) ||
                 !("status" in batch) || typeof batch.status !== "string" ||
                 !["queued", "processing", "completed", "cancelled"].includes(batch.status)) {
                 console.warn("[lead-enrichment] verifier batch cannot be reconnected", {
-                    jobId, requestId: pending.requestId, httpStatus: response.status,
+                    jobId, requestId: (0, pending_batch_1.pendingRequestId)(pending), httpStatus: response.status,
                 });
                 res.status(409).json({ error: "Verifier outcome requires operator review; resume could duplicate paid checks" });
                 return;
@@ -628,7 +653,7 @@ exports.app.post("/jobs/:jobId/resume", async (req, res) => {
         }
         catch (error) {
             console.error("[lead-enrichment] unable to reconnect verifier batch", {
-                jobId, requestId: pending.requestId,
+                jobId, requestId: (0, pending_batch_1.pendingRequestId)(pending),
                 error: error instanceof Error ? error.message : String(error),
             });
             res.status(502).json({ error: "Unable to reconnect to the verifier batch" });

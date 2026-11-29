@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isIP } from "node:net";
 
 export interface RankedCandidate {
   email: string;
@@ -128,6 +129,19 @@ export const normalizeDomain = (value: string): string => {
   }
 };
 
+export const normalizeCompanyDomain = (value: string): string => {
+  const domain = normalizeDomain(value);
+  const excluded = [
+    "linkedin.com", "facebook.com", "instagram.com", "twitter.com", "x.com",
+    "tiktok.com", "youtube.com", "google.com", "yelp.com",
+  ];
+  if (!domain || isIP(domain) || !domain.includes(".") ||
+      !/^(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))*$/.test(domain) ||
+      /\.(local|internal)$/i.test(domain) ||
+      excluded.some((host) => domain === host || domain.endsWith(`.${host}`))) return "";
+  return domain;
+};
+
 export interface SplitFullName {
   firstName: string;
   lastName: string;
@@ -162,6 +176,8 @@ export interface CsvHeaderMappings {
   companyNameColumn?: string;
   websiteColumn?: string;
   addressColumn?: string;
+  phoneColumn?: string;
+  categoryColumn?: string;
   ownerNameColumn?: string;
   fullNameColumn?: string;
   headers: string[];
@@ -203,6 +219,8 @@ export const detectCsvHeaderMappings = (
       "company_address",
       "location",
   ]);
+  const phoneColumn = find(["phone", "phone_number", "telephone", "business_phone"]);
+  const categoryColumn = find(["main_category", "category", "industry", "business_category"]);
   const companyNameColumn = find([
       "name",
       "company_name",
@@ -257,6 +275,8 @@ export const detectCsvHeaderMappings = (
   ]);
   if (websiteColumn) result.websiteColumn = websiteColumn;
   if (addressColumn) result.addressColumn = addressColumn;
+  if (phoneColumn) result.phoneColumn = phoneColumn;
+  if (categoryColumn) result.categoryColumn = categoryColumn;
   if (companyNameColumn) result.companyNameColumn = companyNameColumn;
   if (ownerNameColumn) result.ownerNameColumn = ownerNameColumn;
   if (fullNameColumn) result.fullNameColumn = fullNameColumn;

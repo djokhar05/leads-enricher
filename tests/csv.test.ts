@@ -5,6 +5,7 @@ import {
   csvEscape,
   detectCsvHeaderMappings,
   normalizeDomain,
+  normalizeCompanyDomain,
   rankedCandidateEmails,
   splitFullName,
   stableRowId,
@@ -120,6 +121,15 @@ test("company-only CSV headers and website domains are detected", () => {
   );
   assert.equal(normalizeDomain("https://www.example.com/about"), "example.com");
   assert.equal(normalizeDomain("example.co.uk"), "example.co.uk");
+});
+
+test("search context columns and usable company domains are detected", () => {
+  const mappings = detectCsvHeaderMappings(["name", "phone", "address", "main_category"]);
+  assert.equal(mappings.phoneColumn, "phone");
+  assert.equal(mappings.categoryColumn, "main_category");
+  assert.equal(normalizeCompanyDomain("https://www.example.com/path"), "example.com");
+  assert.equal(normalizeCompanyDomain("https://www.linkedin.com/company/example"), "");
+  assert.equal(normalizeCompanyDomain("http://127.0.0.1/"), "");
 });
 
 test("synthetic AI names generate candidates independently of source header mappings", () => {

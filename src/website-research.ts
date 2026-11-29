@@ -6,7 +6,8 @@ export interface WebsiteResearchResult {
   title: string;
   text: string;
   people?: string[];
-  source: "company-domain";
+  pages?: Array<{ url: string; text: string }>;
+  source: "company-domain" | "public-search";
 }
 
 const stripHtml = (html: string): string =>
@@ -42,6 +43,7 @@ export const researchCompanyDomain = async (
     let text = "";
     let sourceUrl = url;
     const people = new Set<string>();
+    const pages: Array<{ url: string; text: string }> = [];
     const paths = ["", "/about", "/team", "/leadership"];
     const bareDomain = domain.replace(/^www\./, "").toLowerCase();
     for (const path of paths) {
@@ -70,6 +72,7 @@ export const researchCompanyDomain = async (
         for (const name of extractJsonLdPeople(html)) people.add(name);
         const pageText = stripHtml(html).slice(0, 3_000);
         if (pageText) {
+          pages.push({ url: response.url, text: pageText });
           if (!text) sourceUrl = pageUrl;
           text = `${text}\n${pageText}`.slice(0, 6_000);
         }
@@ -90,6 +93,7 @@ export const researchCompanyDomain = async (
       title,
       text,
       people: [...people],
+      pages,
       source: "company-domain",
     };
   } catch {
@@ -99,55 +103,86 @@ export const researchCompanyDomain = async (
 };
 
 export const researchCompanySearch = async (
-  companyName: string,
-  address?: string,
-): Promise<WebsiteResearchResult | null> => {
-  const query = [companyName, address]
-    .map((value) => String(value || "").trim())
-    .filter(Boolean)
-    .join(" ");
-  if (!query) return null;
-  const searchQuery = `${query} owner founder CEO team contact`;
-  const enc = encodeURIComponent(searchQuery);
-  const searches = [
-    `https://www.google.com/search?q=${enc}`,
-    `https://www.bing.com/search?q=${enc}`,
-    `https://html.duckduckgo.com/html/?q=${enc}`,
-  ];
-  let combinedText = "";
-  let sourceUrl = searches[0];
-  for (const url of searches) {
+  company: { name: string; domain?: string; address?: string; phone?: string; category?: string },
+  apiKey: string,
+  signal?: AbortSignal,
+  secondSearch = false,
+): Promise<WebsiteResearchResult[]> => {
+  if (!company.name.trim()) throw new Error("Search discovery requires a company name");
+  if (!apiKey) throw new Error("TAVILY_API_KEY is not configured");
+  const query = secondSearch
+    ? [company.name, company.phone || company.address, "owner founder CEO"]
+    : [company.name, company.domain, company.address, company.phone, company.category, "owner founder CEO leadership"];
+  const response = await fetch("https://api.tavily.com/search", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      query: query.filter(Boolean).join(" ").slice(0, 1000),
+      search_depth: "basic",
+      max_results: 5,
+    }),
+    signal: signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(15_000)])
+      : AbortSignal.timeout(15_000),
+  });
+  if (!response.ok) throw new Error(`Tavily search returned HTTP ${response.status}`);
+  const body: unknown = await response.json();
+  if (!body || typeof body !== "object" || !("results" in body) || !Array.isArray(body.results)) {
+    throw new Error("Tavily search returned an invalid response");
+  }
+  const results: WebsiteResearchResult[] = [];
+  for (const result of body.results.slice(0, 5)) {
+    if (!result || typeof result !== "object" ||
+        typeof result.url !== "string" || typeof result.content !== "string") continue;
+    let url: URL;
     try {
-      const response = await fetch(url, {
-        redirect: "manual",
-        signal: AbortSignal.timeout(8_000),
-        headers: {
-          Accept: "text/html",
-          "User-Agent":
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-        },
-      });
-      if (!response.ok) continue;
-      const contentType = response.headers.get("content-type") || "";
-      if (!contentType.includes("text/html")) continue;
-      const html = (await response.text()).slice(0, 750_000);
-      const text = stripHtml(html).slice(0, 5_000);
-      if (text) {
-        if (!combinedText) sourceUrl = url;
-        combinedText = `${combinedText}\nSource: ${url}\n${text}`.slice(
-          0,
-          12_000,
-        );
-      }
+      url = new URL(result.url);
     } catch {
       continue;
     }
+    if (url.protocol !== "https:" || url.username || url.password ||
+        !validPublicDomain(url.hostname) || !url.hostname.includes(".")) continue;
+    const text = result.content.trim().slice(0, 6_000);
+    if (text) results.push({
+      url: url.toString(),
+      title: typeof result.title === "string" ? result.title.slice(0, 300) : "",
+      text,
+      source: "public-search",
+    });
   }
-  if (!combinedText) return null;
-  return {
-    url: sourceUrl,
-    title: companyName,
-    text: combinedText,
-    source: "company-domain",
-  };
+  return results;
+};
+
+const normalizeIdentity = (value: string): string =>
+  value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim().replace(/\s+/g, " ");
+
+export const containsCompanyName = (text: string, companyName: string): boolean => {
+  const name = normalizeIdentity(companyName);
+  return name.length >= 3 && ` ${normalizeIdentity(text)} `.includes(` ${name} `);
+};
+
+export const matchesBusiness = (
+  result: WebsiteResearchResult,
+  company: { name: string; domain?: string; address?: string; phone?: string },
+): boolean => {
+  const text = `${result.title} ${result.text}`;
+  if (!containsCompanyName(text, company.name)) return false;
+  const host = new URL(result.url).hostname.toLowerCase().replace(/^www\./, "");
+  const escapedDomain = (company.domain || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const domainInText = escapedDomain && new RegExp(
+    `(^|[^a-z0-9.-])(?:www\\.)?${escapedDomain}(?!(?:[a-z0-9-]|\\.[a-z0-9]))`,
+    "i",
+  ).test(text);
+  const domainMatches = Boolean(company.domain &&
+    (host === company.domain || host.endsWith(`.${company.domain}`) ||
+      domainInText));
+  const digits = (company.phone || "").replace(/\D/g, "");
+  const phoneMatches = digits.length >= 7 &&
+    (text.match(/\+?\d[\d(). -]{5,}\d/g) || []).some((phone) => phone.replace(/\D/g, "") === digits);
+  const address = normalizeIdentity(company.address || "");
+  const addressMatches = address.length >= 10 && normalizeIdentity(text).includes(address);
+  return domainMatches || phoneMatches || addressMatches;
 };

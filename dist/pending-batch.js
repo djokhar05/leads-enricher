@@ -3,10 +3,14 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.reconcileBatchAcknowledgements = exports.completePendingBatch = exports.deletePendingBatch = exports.savePendingBatch = exports.loadPendingBatch = void 0;
+exports.reconcileBatchAcknowledgements = exports.completePendingBatch = exports.deletePendingBatch = exports.savePendingBatch = exports.loadPendingBatch = exports.pendingRequestId = void 0;
 const node_fs_1 = __importDefault(require("node:fs"));
 const node_path_1 = __importDefault(require("node:path"));
 const node_crypto_1 = require("node:crypto");
+const pendingRequestId = (batch) => batch.activeRequestId ||
+    (batch.readyVerifierCompleted && !batch.researchVerifierCompleted && batch.researchRequestId) ||
+    batch.requestId;
+exports.pendingRequestId = pendingRequestId;
 const location = (directory, jobId) => {
     const name = (0, node_crypto_1.createHash)("sha256").update(jobId).digest("hex");
     return node_path_1.default.join(directory, "pending-batches", `${name}.json`);
@@ -31,6 +35,22 @@ const loadPendingBatch = (directory, jobId) => {
         [batch.providerChecksCount, batch.billableChecksCount, batch.billingUnknownCount, batch.cacheHitCount]
             .some((value) => value !== undefined && (!Number.isSafeInteger(value) || value < 0)) ||
         (batch.verifierCompleted !== undefined && typeof batch.verifierCompleted !== "boolean") ||
+        (batch.activeRequestId !== undefined && typeof batch.activeRequestId !== "string") ||
+        (batch.completedRequestIds !== undefined &&
+            (!Array.isArray(batch.completedRequestIds) || batch.completedRequestIds.some((id) => typeof id !== "string" || !id))) ||
+        (batch.searchAttempts !== undefined &&
+            (typeof batch.searchAttempts !== "object" || batch.searchAttempts === null ||
+                Object.values(batch.searchAttempts).some((count) => !Number.isSafeInteger(count) || count < 0 || count > 2))) ||
+        (batch.researchFinishedGroups !== undefined &&
+            (!Array.isArray(batch.researchFinishedGroups) ||
+                batch.researchFinishedGroups.some((key) => typeof key !== "string"))) ||
+        (batch.sequential !== undefined &&
+            (!["ready", "research"].includes(batch.sequential.phase) ||
+                !Number.isSafeInteger(batch.sequential.round) || batch.sequential.round < 0 ||
+                !Array.isArray(batch.sequential.rowIds) ||
+                batch.sequential.rowIds.some((id) => typeof id !== "string") ||
+                (batch.sequential.emails !== undefined &&
+                    (!Array.isArray(batch.sequential.emails) || batch.sequential.emails.some((email) => typeof email !== "string"))))) ||
         !Array.isArray(batch.rows) || batch.rows.length !== batch.endRow - batch.startRow + 1) {
         throw new Error("Invalid saved enrichment batch; operator review required");
     }
@@ -65,25 +85,30 @@ const deletePendingBatch = (directory, jobId) => {
 };
 exports.deletePendingBatch = deletePendingBatch;
 const completePendingBatch = (directory, batch) => {
-    if (batch.verifierCompleted) {
+    const completedIds = new Set(batch.completedRequestIds || []);
+    if (batch.verifierCompleted)
+        completedIds.add(batch.requestId);
+    if (completedIds.size > 0) {
         const folder = node_path_1.default.join(directory, "batch-acknowledgements");
         node_fs_1.default.mkdirSync(folder, { recursive: true, mode: 0o700 });
         node_fs_1.default.chmodSync(folder, 0o700);
         syncDirectory(directory);
-        const name = (0, node_crypto_1.createHash)("sha256").update(batch.requestId).digest("hex");
-        const filename = node_path_1.default.join(folder, `${name}.json`);
-        if (!node_fs_1.default.existsSync(filename)) {
-            const temporary = `${filename}.${(0, node_crypto_1.randomUUID)()}.tmp`;
-            const fd = node_fs_1.default.openSync(temporary, "wx", 0o600);
-            try {
-                node_fs_1.default.writeFileSync(fd, JSON.stringify({ requestId: batch.requestId, jobId: batch.jobId }));
-                node_fs_1.default.fsyncSync(fd);
+        for (const requestId of completedIds) {
+            const name = (0, node_crypto_1.createHash)("sha256").update(requestId).digest("hex");
+            const filename = node_path_1.default.join(folder, `${name}.json`);
+            if (!node_fs_1.default.existsSync(filename)) {
+                const temporary = `${filename}.${(0, node_crypto_1.randomUUID)()}.tmp`;
+                const fd = node_fs_1.default.openSync(temporary, "wx", 0o600);
+                try {
+                    node_fs_1.default.writeFileSync(fd, JSON.stringify({ requestId, jobId: batch.jobId }));
+                    node_fs_1.default.fsyncSync(fd);
+                }
+                finally {
+                    node_fs_1.default.closeSync(fd);
+                }
+                node_fs_1.default.renameSync(temporary, filename);
+                syncDirectory(folder);
             }
-            finally {
-                node_fs_1.default.closeSync(fd);
-            }
-            node_fs_1.default.renameSync(temporary, filename);
-            syncDirectory(folder);
         }
     }
     (0, exports.deletePendingBatch)(directory, batch.jobId);
