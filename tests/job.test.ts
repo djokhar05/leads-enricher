@@ -74,6 +74,62 @@ test("AI search review accepts empty results and reports sanitized provider fail
   assert.equal(fallbackCalls, 1);
 });
 
+test("search and AI rate limits identify the service that paused the job", async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lead-search-rate-limit-"));
+  const previous = {
+    audit: config.auditDir, enabled: config.llmEnabled, provider: config.llmProvider,
+    key: config.llmApiKey, base: config.llmBaseUrl, fallback: config.llmFallbackApiKey,
+    fallbackBase: config.llmFallbackBaseUrl, tavily: config.tavilyApiKey,
+  };
+  config.auditDir = path.join(directory, "audit");
+  config.llmEnabled = true;
+  config.llmProvider = "gemini";
+  config.llmApiKey = "ai-key";
+  config.llmBaseUrl = "http://ai.test";
+  config.llmFallbackApiKey = "fallback-key";
+  config.llmFallbackBaseUrl = "http://fallback.test";
+  config.tavilyApiKey = "search-key";
+  t.after(() => {
+    config.auditDir = previous.audit;
+    config.llmEnabled = previous.enabled;
+    config.llmProvider = previous.provider;
+    config.llmApiKey = previous.key;
+    config.llmBaseUrl = previous.base;
+    config.llmFallbackApiKey = previous.fallback;
+    config.llmFallbackBaseUrl = previous.fallbackBase;
+    config.tavilyApiKey = previous.tavily;
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const inputPath = path.join(directory, "input.csv");
+  fs.writeFileSync(inputPath, "company,website\nAcme,acme.test\n");
+  let tavilyLimited = false;
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0]) => {
+    if (String(input) === "https://api.tavily.com/search") {
+      if (tavilyLimited) return new Response(null, { status: 429 });
+      return Response.json({ results: [{
+        url: "https://acme.test/team", title: "Acme", content: "Jane Smith is founder of Acme.",
+      }] });
+    }
+    return new Response(null, { status: 429 });
+  });
+  const options = {
+    inputPath, stateDir: path.join(directory, "jobs"), provider: "builtin",
+    providerCallLimit: 4, batchSize: 1, verifierBaseUrl: "http://verifier",
+    verifierAuthToken: "", companyNameColumn: "company", websiteColumn: "website",
+    llmEnabled: true, websiteResearchEnabled: false, searchDiscoveryEnabled: true,
+    searchCallLimit: 4, sequentialVerification: true, excludeMissingEmail: false,
+  };
+  const ai = await runLeadJob({ ...options, id: "ai-limit", outputPath: path.join(directory, "ai.csv") });
+  assert.equal(ai.status, "paused");
+  assert.equal(ai.pausedReason, "AI provider quota or rate limit reached");
+  assert.match(ai.error || "", /Gemini returned HTTP 429; OpenAI returned HTTP 429/);
+  tavilyLimited = true;
+  const search = await runLeadJob({ ...options, id: "search-limit", outputPath: path.join(directory, "search.csv") });
+  assert.equal(search.status, "paused");
+  assert.equal(search.pausedReason, "Tavily search quota or rate limit reached");
+  assert.match(search.error || "", /Tavily search returned HTTP 429/);
+});
+
 test("sequential verification stops after a valid candidate and prefers a later valid result", async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lead-sequential-"));
   const oldAuditDir = config.auditDir;

@@ -1090,7 +1090,11 @@ const runLeadJob = async (options) => {
         else if (/429|rate.?limit/i.test(message)) {
             state.status = "paused";
             state.currentStage = "paused";
-            state.pausedReason = "Verifier provider quota or rate limit reached";
+            state.pausedReason = message.startsWith("AI search review unavailable:")
+                ? "AI provider quota or rate limit reached"
+                : message.startsWith("Tavily search returned HTTP")
+                    ? "Tavily search quota or rate limit reached"
+                    : "Verifier provider quota or rate limit reached";
             state.pausedAt = new Date().toISOString();
         }
         else {
