@@ -92,32 +92,42 @@ export const enrichWithLlm = async (
         .replace(/^```(?:json)?/i, "")
         .replace(/```$/, "")
         .trim();
-      const parsed = JSON.parse(normalized) as {
-        names?: Array<{ firstName?: unknown; lastName?: unknown; source?: unknown }>;
-      };
-      if (requireEvidence && (!Array.isArray(parsed.names) ||
-          parsed.names.some((name) => !name || typeof name.firstName !== "string" ||
-            typeof name.lastName !== "string" || typeof name.source !== "string"))) {
-        throw new Error("AI search review returned invalid evidence");
+      const parsed: unknown = JSON.parse(normalized);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !("names" in parsed) ||
+          !Array.isArray(parsed.names)) {
+        if (requireEvidence) throw new Error("AI search review returned invalid evidence: names must be an array");
+        return { names, evidence };
       }
-      if (Array.isArray(parsed.names)) {
-        names = parsed.names
-          .filter(
-            (name) =>
-              typeof name.firstName === "string" &&
-              typeof name.lastName === "string",
-          )
-          .map((name) =>
-            `${String(name.firstName).trim()} ${String(name.lastName).trim()}`,
-          )
-          .filter((name) => name.trim().length > 1);
-        evidence = parsed.names
-          .filter((name) => typeof name.firstName === "string" && typeof name.lastName === "string" && typeof name.source === "string")
-          .map((name) => ({
-            name: `${String(name.firstName).trim()} ${String(name.lastName).trim()}`,
-            quote: String(name.source).trim(),
-          }));
+      if (requireEvidence) {
+        for (const name of parsed.names) {
+          if (!name || typeof name !== "object" || Array.isArray(name)) {
+            throw new Error("AI search review returned invalid evidence: name must be an object");
+          }
+          for (const field of ["firstName", "lastName", "source"] as const) {
+            if (!(field in name) || typeof name[field] !== "string") {
+              throw new Error(`AI search review returned invalid evidence: ${field} must be a string`);
+            }
+          }
+        }
       }
+      names = parsed.names
+        .filter(
+          (name) =>
+            name && typeof name === "object" &&
+            typeof name.firstName === "string" &&
+            typeof name.lastName === "string",
+        )
+        .map((name) =>
+          `${String(name.firstName).trim()} ${String(name.lastName).trim()}`,
+        )
+        .filter((name) => name.trim().length > 1);
+      evidence = parsed.names
+        .filter((name) => name && typeof name === "object" &&
+          typeof name.firstName === "string" && typeof name.lastName === "string" && typeof name.source === "string")
+        .map((name) => ({
+          name: `${String(name.firstName).trim()} ${String(name.lastName).trim()}`,
+          quote: String(name.source).trim(),
+        }));
     } catch (error) {
       if (requireEvidence) throw error;
       names = [];
@@ -159,6 +169,27 @@ export const enrichWithLlm = async (
             temperature: 0,
             responseMimeType: "application/json",
             maxOutputTokens: 512,
+            ...(requireEvidence ? {
+              responseJsonSchema: {
+                type: "object",
+                properties: {
+                  names: {
+                    type: "array",
+                    items: {
+                      type: "object",
+                      properties: {
+                        firstName: { type: "string" },
+                        lastName: { type: "string" },
+                        source: { type: "string" },
+                        confidence: { type: "number" },
+                      },
+                      required: ["firstName", "lastName", "source"],
+                    },
+                  },
+                },
+                required: ["names"],
+              },
+            } : {}),
           },
         }),
         signal: signal
@@ -172,15 +203,25 @@ export const enrichWithLlm = async (
     const body = await response.json() as {
       candidates?: Array<{
         content?: { parts?: Array<{ text?: string }> };
+        finishReason?: string;
       }>;
+      promptFeedback?: { blockReason?: string };
       usageMetadata?: { totalTokenCount?: number };
     };
+    const finishReason = body.candidates?.[0]?.finishReason || body.promptFeedback?.blockReason;
+    const safeReason = finishReason && /^[A-Z0-9_]{1,60}$/.test(finishReason) ? ` (${finishReason})` : "";
+    if (requireEvidence && finishReason && finishReason !== "STOP") {
+      throw new Error(`AI search review returned an incomplete response${safeReason}`);
+    }
     const content =
       body.candidates?.[0]?.content?.parts
         ?.map((part) => part.text || "")
-        .join("") || "[]";
+        .join("") || "";
+    if (requireEvidence && !content.trim()) {
+      throw new Error(`AI search review returned no content${safeReason}`);
+    }
     return {
-      ...parseNames(content),
+      ...parseNames(content || "[]"),
       costEstimateUsd: 0,
       tokenCount: Number(body.usageMetadata?.totalTokenCount) || 0,
     };
@@ -227,10 +268,10 @@ export const enrichWithLlm = async (
       choices?: Array<{ message?: { content?: string } }>;
       usage?: { total_tokens?: number };
     };
-    const content =
-      body.choices?.[0]?.message?.content || '{"names":[]}';
+    const content = body.choices?.[0]?.message?.content || "";
+    if (requireEvidence && !content.trim()) throw new Error("AI search review returned no content");
     return {
-      ...parseNames(content),
+      ...parseNames(content || '{"names":[]}'),
       costEstimateUsd: 0,
       tokenCount: Number(body.usage?.total_tokens) || 0,
     };
@@ -243,8 +284,11 @@ export const enrichWithLlm = async (
       if (error instanceof Error && /^(Gemini|OpenAI) returned HTTP \d{3}$/.test(error.message)) {
         return error.message;
       }
-      if (error instanceof Error && error.message === "AI search review returned invalid evidence") {
-        return `${provider}: invalid evidence format`;
+      if (error instanceof Error && error.message.startsWith("AI search review returned invalid evidence: ")) {
+        return `${provider}: invalid evidence format (${error.message.slice("AI search review returned invalid evidence: ".length)})`;
+      }
+      if (error instanceof Error && /^AI search review returned (no content|an incomplete response)( \([A-Z0-9_]{1,60}\))?$/.test(error.message)) {
+        return `${provider}: ${error.message.slice("AI search review returned ".length)}`;
       }
       return `${provider}: request failed or response could not be read`;
     };

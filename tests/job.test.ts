@@ -74,6 +74,40 @@ test("AI search review accepts empty results and reports sanitized provider fail
   assert.equal(fallbackCalls, 1);
 });
 
+test("Gemini evidence review requests a schema and explains invalid or incomplete responses", async (t) => {
+  const previous = {
+    enabled: config.llmEnabled, provider: config.llmProvider, key: config.llmApiKey,
+    base: config.llmBaseUrl, fallback: config.llmFallbackApiKey,
+  };
+  config.llmEnabled = true;
+  config.llmProvider = "gemini";
+  config.llmApiKey = "ai-key";
+  config.llmBaseUrl = "http://ai.test";
+  config.llmFallbackApiKey = "";
+  t.after(() => {
+    config.llmEnabled = previous.enabled;
+    config.llmProvider = previous.provider;
+    config.llmApiKey = previous.key;
+    config.llmBaseUrl = previous.base;
+    config.llmFallbackApiKey = previous.fallback;
+  });
+  let incomplete = false;
+  t.mock.method(globalThis, "fetch", async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const body = JSON.parse(String(init?.body)) as {
+      generationConfig: { responseJsonSchema: { required: string[]; properties: { names: { items: { required: string[] } } } } };
+    };
+    assert.deepEqual(body.generationConfig.responseJsonSchema.required, ["names"]);
+    assert.deepEqual(body.generationConfig.responseJsonSchema.properties.names.items.required, ["firstName", "lastName", "source"]);
+    if (incomplete) return Response.json({ candidates: [{ finishReason: "MAX_TOKENS" }] });
+    return Response.json({ candidates: [{ content: { parts: [{ text: '{"names":[{"firstName":"Jane","lastName":"Doe","source":null}]}' }] } }] });
+  });
+  await assert.rejects(enrichWithLlm({ companyName: "Example" }, undefined, true),
+    /Gemini: invalid evidence format \(source must be a string\)/);
+  incomplete = true;
+  await assert.rejects(enrichWithLlm({ companyName: "Example" }, undefined, true),
+    /Gemini: an incomplete response \(MAX_TOKENS\)/);
+});
+
 test("search and AI rate limits identify the service that paused the job", async (t) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lead-search-rate-limit-"));
   const previous = {
