@@ -8,7 +8,7 @@ import { config } from "../src/config";
 import { runLeadJob, VERIFIER_REVIEW_REQUIRED } from "../src/job";
 import { enrichWithLlm } from "../src/provider-adapters";
 import { rankedCandidateEmails, stableRowId } from "../src/csv";
-import { loadPendingBatch, pendingRequestId, reconcileBatchAcknowledgements, savePendingBatch } from "../src/pending-batch";
+import { completePendingBatch, loadPendingBatch, pendingRequestId, reconcileBatchAcknowledgements, savePendingBatch } from "../src/pending-batch";
 import { saveJobState } from "../src/state";
 import { clearDomainCache } from "../src/domain-cache";
 import type { LeadJobState } from "../src/types";
@@ -297,6 +297,10 @@ test("opt-in search reviews source evidence and preserves its request limit on r
     assert.equal(rows[0].candidate_email, "jane.smith@search-company.test");
     assert.match(rows[0].verification_reason, /https:\/\/search-company\.test\/people/);
     assert.match(rows[0].verification_reason, /Jane Smith is the founder of Acme/);
+    const acknowledgementFiles = fs.readdirSync(path.join(options.stateDir, "batch-acknowledgements"));
+    assert.equal(acknowledgementFiles.length, 1);
+    const acknowledgement = JSON.parse(fs.readFileSync(path.join(options.stateDir, "batch-acknowledgements", acknowledgementFiles[0]), "utf8")) as { requestId: string };
+    assert.match(acknowledgement.requestId, /-research$/);
 
     quote = "Jane Smith is the CEO of another company.";
     const invalid = await runLeadJob({
@@ -399,6 +403,29 @@ test("sequential verifier rounds are acknowledged only after the output checkpoi
   await reconcileBatchAcknowledgements(directory, "http://verifier", "");
   assert.deepEqual(acknowledged.sort(), ["batch-ready-0", "batch-ready-1"]);
   assert.equal(loadPendingBatch(directory, state.id), undefined);
+});
+
+test("legacy research batches acknowledge only completed verifier request IDs", (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "lead-legacy-ack-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const base = {
+    version: 1 as const, jobId: "legacy", startRow: 1, endRow: 1, outputOffset: 0,
+    rows: [{ rowId: "row", source: {}, verificationStatus: "valid" as const, provenance: [] }],
+  };
+  completePendingBatch(directory, {
+    ...base, requestId: "research-only", verifierCompleted: true, readyVerifierCompleted: true,
+    researchVerifierCompleted: true, researchRequestId: "research-only-research",
+  });
+  completePendingBatch(directory, {
+    ...base, requestId: "both", verifierCompleted: true, readyVerifierCompleted: true,
+    readyVerifierResponseCompleted: true, researchVerifierCompleted: true, researchRequestId: "both-research",
+  });
+  completePendingBatch(directory, { ...base, requestId: "older", verifierCompleted: true });
+  const folder = path.join(directory, "batch-acknowledgements");
+  const ids = fs.readdirSync(folder).map((name) =>
+    (JSON.parse(fs.readFileSync(path.join(folder, name), "utf8")) as { requestId: string }).requestId,
+  );
+  assert.deepEqual(ids.sort(), ["both", "both-research", "older", "research-only-research"]);
 });
 
 test("new output omits verification metadata while preserving source values", async (t) => {

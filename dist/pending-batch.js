@@ -86,8 +86,12 @@ const deletePendingBatch = (directory, jobId) => {
 exports.deletePendingBatch = deletePendingBatch;
 const completePendingBatch = (directory, batch) => {
     const completedIds = new Set(batch.completedRequestIds || []);
-    if (batch.verifierCompleted)
+    if (batch.verifierCompleted && (!batch.readyVerifierCompleted || batch.readyVerifierResponseCompleted)) {
         completedIds.add(batch.requestId);
+    }
+    if (batch.researchVerifierCompleted && batch.researchRequestId) {
+        completedIds.add(batch.researchRequestId);
+    }
     if (completedIds.size > 0) {
         const folder = node_path_1.default.join(directory, "batch-acknowledgements");
         node_fs_1.default.mkdirSync(folder, { recursive: true, mode: 0o700 });

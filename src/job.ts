@@ -953,7 +953,7 @@ export const runLeadJob = async (
       applyVerifierResponse(batch, response);
       if (response.status === "completed") {
         pending.researchVerifierCompleted = true;
-        pending.verifierCompleted = Boolean(pending.readyVerifierCompleted);
+        pending.verifierCompleted = Boolean(pending.readyVerifierResponseCompleted);
       }
       pending.rows = batch;
       savePendingBatch(options.stateDir, pending);

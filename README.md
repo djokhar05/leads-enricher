@@ -54,6 +54,13 @@ request ID to correlate service logs. These new events do not include review
 tokens or checked addresses, but existing logs may contain sensitive data;
 redact addresses and credentials before sharing them.
 
+An acknowledgement HTTP 404 can mean that the verifier does not have the
+request ID, or that the configured endpoint does not expose the acknowledgement
+route. The outbox retains the record and retries; a 404 alone does not mean
+the enrichment output was lost. Check the verifier version, endpoint and durable
+batch storage before deciding how to handle the record. Do not silently discard
+it or resubmit paid checks based on the 404 alone.
+
 ## Install
 
 ```bash
