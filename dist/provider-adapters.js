@@ -2,6 +2,59 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.testLlmConnection = exports.enrichWithLlm = exports.findCandidates = void 0;
 const config_1 = require("./config");
+const promises_1 = require("node:timers/promises");
+let geminiQueue = Promise.resolve();
+let lastGeminiRequestAt = 0;
+const waitForGeminiTurn = async (signal) => {
+    signal?.throwIfAborted();
+    const turn = geminiQueue.then(async () => {
+        signal?.throwIfAborted();
+        const delay = Math.max(0, lastGeminiRequestAt + config_1.config.llmGeminiMinIntervalMs - Date.now());
+        if (delay)
+            await (0, promises_1.setTimeout)(delay, undefined, { signal });
+        signal?.throwIfAborted();
+        lastGeminiRequestAt = Date.now();
+    });
+    geminiQueue = turn.catch(() => { });
+    if (!signal)
+        return turn;
+    await new Promise((resolve, reject) => {
+        const onAbort = () => reject(signal.reason);
+        signal.addEventListener("abort", onAbort, { once: true });
+        if (signal.aborted)
+            onAbort();
+        turn.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    });
+};
+const fetchGemini = async (url, init, signal) => {
+    const maxRetryDelayMs = 30_000;
+    for (let attempt = 0;; attempt++) {
+        await waitForGeminiTurn(signal);
+        const response = await fetch(url, {
+            ...init,
+            signal: signal
+                ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+                : AbortSignal.timeout(30_000),
+        });
+        if (response.status !== 429 || attempt >= 2)
+            return response;
+        const retryAfter = response.headers.get("retry-after");
+        const seconds = retryAfter && /^\d+(\.\d+)?$/.test(retryAfter) ? Number(retryAfter) : NaN;
+        const date = retryAfter && !Number.isFinite(seconds) ? Date.parse(retryAfter) : NaN;
+        const requestedDelay = Number.isFinite(seconds)
+            ? seconds * 1000
+            : Number.isFinite(date) ? Math.max(0, date - Date.now()) : 0;
+        if (requestedDelay > maxRetryDelayMs)
+            return response;
+        const backoff = config_1.config.retryBackoffMs * 2 ** attempt;
+        const delay = Math.max(requestedDelay, backoff + Math.random() * backoff * 0.2);
+        if (delay > maxRetryDelayMs)
+            return response;
+        await response.body?.cancel();
+        if (delay)
+            await (0, promises_1.setTimeout)(delay, undefined, { signal });
+    }
+};
 const findCandidates = async (input) => {
     if (!config_1.config.finderBaseUrl)
         return null;
@@ -97,7 +150,7 @@ const enrichWithLlm = async (input, signal, requireEvidence = false) => {
             return null;
         const baseUrl = config_1.config.llmBaseUrl ||
             "https://generativelanguage.googleapis.com/v1beta";
-        const response = await fetch(`${baseUrl.replace(/\/$/, "")}/models/${encodeURIComponent(config_1.config.llmModel)}:generateContent`, {
+        const response = await fetchGemini(`${baseUrl.replace(/\/$/, "")}/models/${encodeURIComponent(config_1.config.llmModel)}:generateContent`, {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
@@ -140,10 +193,7 @@ const enrichWithLlm = async (input, signal, requireEvidence = false) => {
                     } : {}),
                 },
             }),
-            signal: signal
-                ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
-                : AbortSignal.timeout(30_000),
-        });
+        }, signal);
         if (!response.ok) {
             throw new Error(`Gemini returned HTTP ${response.status}`);
         }
@@ -282,7 +332,7 @@ const testLlmConnection = async () => {
         if (provider === "gemini") {
             const baseUrl = config_1.config.llmBaseUrl ||
                 "https://generativelanguage.googleapis.com/v1beta";
-            const response = await fetch(`${baseUrl.replace(/\/$/, "")}/models/${encodeURIComponent(model)}:generateContent`, {
+            const response = await fetchGemini(`${baseUrl.replace(/\/$/, "")}/models/${encodeURIComponent(model)}:generateContent`, {
                 method: "POST",
                 headers: {
                     "Content-Type": "application/json",
@@ -296,7 +346,6 @@ const testLlmConnection = async () => {
                         maxOutputTokens: 128,
                     },
                 }),
-                signal: AbortSignal.timeout(20_000),
             });
             if (!response.ok) {
                 return {

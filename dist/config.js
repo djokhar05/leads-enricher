@@ -40,6 +40,7 @@ exports.config = {
     llmBaseUrl: process.env.LEAD_LLM_BASE_URL?.trim() || "",
     llmApiKey: process.env.LEAD_LLM_API_KEY?.trim() || "",
     llmModel: process.env.LEAD_LLM_MODEL?.trim() || "gemini-3.5-flash-lite",
+    llmGeminiMinIntervalMs: integer("LEAD_LLM_GEMINI_MIN_INTERVAL_MS", 6000, 1000),
     llmEnabled: /^(1|true|yes|on)$/i.test(process.env.LEAD_LLM_ENABLED || "false"),
     llmProvider: (process.env.LEAD_LLM_PROVIDER?.trim().toLowerCase() || "gemini"),
     llmFallbackProvider: (process.env.LEAD_LLM_FALLBACK_PROVIDER?.trim().toLowerCase() || "openai"),

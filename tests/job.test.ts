@@ -13,6 +13,9 @@ import { saveJobState } from "../src/state";
 import { clearDomainCache } from "../src/domain-cache";
 import type { LeadJobState } from "../src/types";
 
+config.llmGeminiMinIntervalMs = 0;
+config.retryBackoffMs = 0;
+
 const batchResponder = (
   makeResult: (request: { requestId: string; emails: string[]; provider: string }) => Record<string, unknown>,
 ) => {
@@ -29,6 +32,113 @@ const batchResponder = (
     return new Response(JSON.stringify({ ...result, requestId, status: "completed" }));
   };
 };
+
+test("Gemini requests from concurrent reviews are paced and queued cancellation is prompt", async (t) => {
+  const previous = {
+    enabled: config.llmEnabled, provider: config.llmProvider, key: config.llmApiKey,
+    fallback: config.llmFallbackApiKey, interval: config.llmGeminiMinIntervalMs,
+  };
+  config.llmEnabled = true;
+  config.llmProvider = "gemini";
+  config.llmApiKey = "ai-key";
+  config.llmFallbackApiKey = "";
+  config.llmGeminiMinIntervalMs = 40;
+  t.after(() => {
+    config.llmEnabled = previous.enabled;
+    config.llmProvider = previous.provider;
+    config.llmApiKey = previous.key;
+    config.llmFallbackApiKey = previous.fallback;
+    config.llmGeminiMinIntervalMs = previous.interval;
+  });
+  const starts: number[] = [];
+  t.mock.method(globalThis, "fetch", async () => {
+    starts.push(Date.now());
+    return Response.json({ candidates: [{ content: { parts: [{ text: '{"names":[]}' }] } }] });
+  });
+  await Promise.all(Array.from({ length: 3 }, () => enrichWithLlm({}, undefined, true)));
+  assert.equal(starts.length, 3);
+  assert.ok(starts[1] - starts[0] >= 38);
+  assert.ok(starts[2] - starts[1] >= 38);
+
+  const first = enrichWithLlm({}, undefined, true);
+  const controller = new AbortController();
+  const cancelled = enrichWithLlm({}, controller.signal, true);
+  controller.abort();
+  await assert.rejects(cancelled, { name: "AbortError" });
+  await first;
+  assert.equal(starts.length, 4);
+});
+
+test("Gemini retries transient 429s, but bounds retries and respects long Retry-After", async (t) => {
+  const previous = {
+    enabled: config.llmEnabled, provider: config.llmProvider, key: config.llmApiKey,
+    fallback: config.llmFallbackApiKey,
+  };
+  config.llmEnabled = true;
+  config.llmProvider = "gemini";
+  config.llmApiKey = "ai-key";
+  config.llmFallbackApiKey = "";
+  t.after(() => {
+    config.llmEnabled = previous.enabled;
+    config.llmProvider = previous.provider;
+    config.llmApiKey = previous.key;
+    config.llmFallbackApiKey = previous.fallback;
+  });
+  let calls = 0;
+  let mode: "transient" | "persistent" | "long" | "short" = "transient";
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    if ((mode === "transient" || mode === "short") && calls === 2) {
+      return Response.json({ candidates: [{ content: { parts: [{ text: '{"names":[]}' }] } }] });
+    }
+    const retryAfter = mode === "long" ? "31" : mode === "short" ? "0.05" : undefined;
+    return new Response(null, { status: 429, headers: retryAfter ? { "Retry-After": retryAfter } : {} });
+  });
+  assert.deepEqual((await enrichWithLlm({}, undefined, true))?.names, []);
+  assert.equal(calls, 2);
+  calls = 0;
+  mode = "persistent";
+  await assert.rejects(enrichWithLlm({}, undefined, true), /Gemini returned HTTP 429/);
+  assert.equal(calls, 3);
+  calls = 0;
+  mode = "long";
+  await assert.rejects(enrichWithLlm({}, undefined, true), /Gemini returned HTTP 429/);
+  assert.equal(calls, 1);
+  calls = 0;
+  mode = "short";
+  const started = Date.now();
+  await enrichWithLlm({}, undefined, true);
+  assert.equal(calls, 2);
+  assert.ok(Date.now() - started >= 45);
+});
+
+test("OpenAI fallback is not retried by the Gemini limiter", async (t) => {
+  const previous = {
+    enabled: config.llmEnabled, provider: config.llmProvider, key: config.llmApiKey,
+    base: config.llmBaseUrl, fallback: config.llmFallbackApiKey, fallbackBase: config.llmFallbackBaseUrl,
+  };
+  config.llmEnabled = true;
+  config.llmProvider = "gemini";
+  config.llmApiKey = "ai-key";
+  config.llmBaseUrl = "http://gemini.test";
+  config.llmFallbackApiKey = "fallback-key";
+  config.llmFallbackBaseUrl = "http://openai.test";
+  t.after(() => {
+    config.llmEnabled = previous.enabled;
+    config.llmProvider = previous.provider;
+    config.llmApiKey = previous.key;
+    config.llmBaseUrl = previous.base;
+    config.llmFallbackApiKey = previous.fallback;
+    config.llmFallbackBaseUrl = previous.fallbackBase;
+  });
+  let fallbackCalls = 0;
+  t.mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0]) => {
+    if (String(input).startsWith("http://openai.test")) fallbackCalls++;
+    return new Response(null, { status: 429 });
+  });
+  await assert.rejects(enrichWithLlm({}, undefined, true), /Gemini returned HTTP 429; OpenAI returned HTTP 429/);
+  assert.equal(fallbackCalls, 1);
+});
 
 test("AI search review accepts empty results and reports sanitized provider failures", async (t) => {
   const previous = {

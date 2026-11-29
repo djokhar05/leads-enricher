@@ -94,6 +94,7 @@ Edit `.env` before starting the service.
 | `LEAD_ENRICHMENT_RETENTION_DAYS` | Terminal snapshot/file retention | `30` |
 | `LEAD_ENRICHMENT_MAX_UPLOAD_BYTES` | Maximum multipart upload | `5368709120` |
 | `TAVILY_API_KEY` | Tavily API key for opt-in search discovery | Empty |
+| `LEAD_LLM_GEMINI_MIN_INTERVAL_MS` | Minimum time between Gemini request starts in this process (minimum 1000 ms) | `6000` |
 
 Provider/finder secrets remain on the enrichment host:
 
@@ -234,6 +235,15 @@ before AI review, so a failed review can be retried without repeating that
 search. Searches interrupted before their results were saved and jobs created
 before this recovery support can still require another search. Resuming a job
 may also continue searching other businesses and incur additional costs.
+
+Gemini requests, including connection tests and retries, are paced across jobs
+in one service process (10 requests per minute by default). HTTP 429 responses
+are retried at most twice with backoff; a `Retry-After` longer than 30 seconds
+is not retried automatically. If Gemini remains unavailable, the configured
+fallback is attempted and the job pauses if AI review is still unavailable.
+The limiter does not coordinate multiple processes or other applications using
+the same Google project. Allow headroom for those requests, and check daily and
+token quotas separately. Lowering the interval can exceed your provider limits.
 
 Mapped domains are normalized and a small set of social/directory domains is
 excluded from email generation, but the service does not independently confirm
